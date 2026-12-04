@@ -18,9 +18,9 @@ describe("ephemeral-oracle", () => {
 
   const providerEphemeralRollup = new anchor.AnchorProvider(
       new anchor.web3.Connection(
-          process.env.PROVIDER_ENDPOINT || "https://devnet.magicblock.app/",
+          process.env.PROVIDER_ENDPOINT || provider.connection.rpcEndpoint,
           {
-            wsEndpoint: process.env.WS_ENDPOINT || "wss://devnet.magicblock.app/",
+            wsEndpoint: process.env.WS_ENDPOINT,
           }
       ),
       anchor.Wallet.local()
@@ -35,7 +35,7 @@ describe("ephemeral-oracle", () => {
   });
 
   it("Initialize price feed 2!", async () => {
-    const tx = await program.methods.initializePriceFeed("pyth-lazer", "1", Array.from(exampleFeedAddress2.toBytes()), 8).accounts({
+    const tx = await program.methods.initializePriceFeed("pyth-lazer", "6", Array.from(exampleFeedAddress2.toBytes()), 8).accounts({
       payer: anchor.getProvider().publicKey,
     }).rpc();
     console.log("Initialize price feed signature", tx);
@@ -46,7 +46,7 @@ describe("ephemeral-oracle", () => {
       symbol: "SOLUSD",
       id: Array(32).fill(0),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -59,6 +59,13 @@ describe("ephemeral-oracle", () => {
       payer: anchor.getProvider().publicKey,
     }).rpc();
     console.log("Update price feed signature", tx);
+  });
+
+  it("Get SOL/USD price from Stork!", async () => {
+    const tx = await program.methods.sample().accounts({
+      priceUpdate: exampleFeedAddress,
+    }).rpc();
+    console.log("Use price transaction   signature", tx);
   });
 
   it("Delegate price feed 1!", async () => {
@@ -95,7 +102,7 @@ describe("ephemeral-oracle", () => {
       symbol: "SOLUSD",
       id: Array.from(exampleFeedAddress.toBytes()),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -116,7 +123,7 @@ describe("ephemeral-oracle", () => {
       symbol: "6",
       id: Array.from(exampleFeedAddress2.toBytes()),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -132,14 +139,8 @@ describe("ephemeral-oracle", () => {
     console.log("Update price feed signature", tx);
   });
 
-  it("Get SOL/USD price from Stork!", async () => {
-    const tx = await program.methods.sample().accounts({
-      priceUpdate: exampleFeedAddress,
-    }).rpc();
-    console.log("Use price transaction   signature", tx);
-  });
-
-  it("Get SOL/USD price Pyth!", async () => {
+  it("Get SOL/USD price Pyth!", async function () {
+    if (!process.env.PROVIDER_ENDPOINT) this.skip();
     console.log("price feed id", exampleFeedAddress2.toBase58());
     const tx = await ephemeralProgram.methods.sample().accounts({
       priceUpdate: exampleFeedAddress2,
