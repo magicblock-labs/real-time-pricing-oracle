@@ -1,25 +1,56 @@
 # Real-time Pricing Oracle
 
-This repository contains a Solana program designed to inject price feeds into ephemeral rollups. It includes a chain pusher that subscribes to and posts price updates on-chain, as well as an example of how to consume price data in a Solana program.
+The oracle publishes [Pyth Lazer](https://docs.pyth.network/lazer) and
+[Stork](https://www.stork.network/) prices to feed accounts in an Ephemeral Rollup
+(ER). The Solana program manages the feed accounts; the publisher reads the
+upstream WebSockets and writes price updates to an MBV V2 validator.
 
-Currently supports:
-- [Pyth Lazer](https://docs.pyth.network/lazer)
-- [Stork price feeds](https://www.stork.network/)
+## Running the publisher
 
+Use one publisher per ER target. Upgrade the oracle program under its existing
+program ID on the base chain first, then make sure the target ER is running that
+revision. If the ER preloads the program from a local binary, update that copy
+too. Existing feeds do not need to be reallocated or redelegated.
 
-## Overview
+Stop the old publisher and let its outstanding sends settle before starting
+the new one. The new publisher requires
+`update_price_feeds`; the upgraded program still accepts the old
+`update_price_feed` instruction, so you can roll back the publisher without
+rolling back the program. Do not overlap writers: the legacy instruction does
+not reject stale prices, and the account stores only whole publish seconds.
 
-The project is structured as follows:
-
-- Solana Program: A program that allow to create and update price feeds in the ephemeral rollups.
-- Chain Pusher: A component that subscribes to price updates from a price feed and posts these updates on-chain.
-- Example Consumer: An example demonstrating how to consume and utilize the price data within a Solana program.
-
-## Running the chain pusher
+Set `ORACLE_PRIVATE_KEY` and `ORACLE_AUTH_HEADER` in the process environment, then
+point the publisher at the target validator's RPC:
 
 ```bash
-cargo run -- --auth-header "Bearer <your_auth_token>" --ws-urls "ws_url1,ws_url2" --cluster "https://devnet.magicblock.app"
+cargo run --release -- --ws-urls "ws_url1,ws_url2" --cluster "$ER_RPC_URL" --catalog
 ```
+
+`--catalog` subscribes to the checked-in Pyth feeds at their configured cadences.
+To publish a subset, use `--price-feeds BTCUSD,SOLUSD` instead; this defaults to
+the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints. To
+include Stork in the same publisher, set `ORACLE_STORK_WS_URLS`,
+`ORACLE_STORK_AUTH_HEADER`, and `ORACLE_STORK_PRICE_FEEDS`.
+
+Each flush sends the feeds with pending observations; it does not wait for a
+full batch. The flush interval is normally 50 ms, 200 ms for a target with only
+200 ms Pyth subscriptions, and 1 ms if a 1 ms Pyth subscription is configured.
+The publisher keeps only the newest pending observation per feed while a
+transaction is in flight. On MBV V2 a successful send already reports execution;
+the publisher looks up signature status only if the send outcome is uncertain.
+Keep the publisher pointed at one leader RPC so those lookups refer to the same
+ER. After an idle WebSocket read times out, the publisher reconnects rather than
+reusing a socket that may have a partially read message.
+
+If a batch fails because a feed account is no longer available, the publisher
+disables that feed until restart and retries the remaining observations unless
+a newer observation has replaced them. It also retries with a fresh blockhash
+when the original transaction is known not to have landed and cannot still
+execute.
+
+`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 127).
+`ORACLE_COMPUTE_UNITS` sets the compute limit per transaction (default 1,000,000).
+Validate those limits on a disposable V2 validator before switching a target.
 
 ## Consuming price data in a Solana program
 
