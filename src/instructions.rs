@@ -1,49 +1,32 @@
-use crate::types::UpdateData;
-use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::instruction::{AccountMeta, Instruction};
-use solana_program::pubkey::Pubkey;
-use solana_sdk::pubkey;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::{pubkey, Pubkey};
 
-const ID: Pubkey = pubkey!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
+use crate::feed::{Feed, Price};
 
-pub fn update_price_feed(
-    payer: &Pubkey,
-    provider: &String,
-    update_data: &UpdateData,
+pub const ID: Pubkey = pubkey!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
+pub const FEED_DISCRIMINATOR: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
+
+// Anchor's global:update_price_feeds discriminator.
+const UPDATE_FEEDS: [u8; 8] = [119, 136, 90, 195, 156, 75, 120, 25];
+
+/// Rows and writable accounts must follow the same ascending PDA order.
+pub fn update_price_feeds<'a>(
+    payer: Pubkey,
+    updates: impl ExactSizeIterator<Item = (&'a Feed, Price)>,
 ) -> Instruction {
-    let price_feed = Pubkey::find_program_address(
-        &[
-            b"price_feed",
-            provider.as_bytes(),
-            update_data.symbol.as_bytes(),
-        ],
-        &ID,
-    )
-    .0;
+    let mut accounts = Vec::with_capacity(updates.len() + 1);
+    accounts.push(AccountMeta::new_readonly(payer, true));
+    let mut data = UPDATE_FEEDS.to_vec();
+    data.extend_from_slice(&(updates.len() as u32).to_le_bytes());
+    for (feed, price) in updates {
+        accounts.push(AccountMeta::new(feed.address, false));
+        // Match the fields of the program's FeedUpdate in Borsh order.
+        borsh::to_writer(&mut data, &(&feed.provider, &feed.symbol, &price))
+            .expect("writing to a Vec cannot fail");
+    }
     Instruction {
         program_id: ID,
-        accounts: vec![
-            AccountMeta::new(*payer, true),
-            AccountMeta::new(price_feed, false),
-        ],
-        data: UpdatePriceFeed {
-            provider: provider.clone(),
-            update_data: update_data.clone(),
-        }
-        .data(),
-    }
-}
-
-#[derive(BorshSerialize, BorshDeserialize)]
-pub struct UpdatePriceFeed {
-    pub provider: String,
-    pub update_data: UpdateData,
-}
-
-impl UpdatePriceFeed {
-    pub fn data(&self) -> Vec<u8> {
-        let mut data = vec![28, 9, 93, 150, 86, 153, 188, 115];
-        data.extend(borsh::to_vec(&self).unwrap());
-        data
+        accounts,
+        data,
     }
 }
