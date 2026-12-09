@@ -20,9 +20,7 @@ pub struct Feeds {
 impl Feeds {
     pub async fn load(args: &Args) -> Result<Self> {
         let mut accounts = Vec::new();
-        let mut subscriptions = Vec::new();
-        let mut urls = args.ws_urls.clone();
-        urls.extend(args.ws_url.iter().cloned());
+        let urls = args.upstream_urls();
         if urls.is_empty() {
             return Err("provide ORACLE_WS_URLS or --ws-urls".into());
         }
@@ -31,28 +29,27 @@ impl Feeds {
             urls,
             auth: args.auth_header.clone(),
         });
-        let names: Vec<_> = if args.price_feeds.is_empty() {
-            vec!["SOLUSD"]
+        let mut subscriptions = if args.catalog {
+            pyth::Selection::Catalog
+                .subscriptions(upstream, &mut accounts)
+                .await?
         } else {
-            args.price_feeds.iter().map(|name| name.trim()).collect()
+            let names = if args.price_feeds.is_empty() {
+                vec!["SOLUSD"]
+            } else {
+                args.price_feeds.iter().map(|name| name.trim()).collect()
+            };
+            if upstream.urls.iter().any(|url| url.contains("stork")) {
+                vec![Subscription::stork(upstream, names, &mut accounts)?]
+            } else {
+                pyth::Selection::Subset {
+                    channel: args.channel.as_deref(),
+                    names: &names,
+                }
+                .subscriptions(upstream, &mut accounts)
+                .await?
+            }
         };
-        if upstream.urls.iter().any(|url| url.contains("stork")) {
-            if args.catalog {
-                return Err("--catalog requires a Pyth endpoint".into());
-            }
-            subscriptions.push(Subscription::stork(upstream, names, &mut accounts)?);
-        } else {
-            for (channel, ids) in
-                pyth::groups(args.catalog, args.channel.as_deref(), &names).await?
-            {
-                subscriptions.push(Subscription::pyth(
-                    Arc::clone(&upstream),
-                    &channel,
-                    ids,
-                    &mut accounts,
-                )?);
-            }
-        }
         if let Some(auth) = &args.stork_auth_header {
             subscriptions.push(Subscription::stork(
                 Arc::new(Upstream {

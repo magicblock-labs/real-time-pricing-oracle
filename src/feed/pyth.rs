@@ -5,7 +5,8 @@ use std::{
 };
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Map, Value};
+use tracing::warn;
 
 use super::{register, Feed, FrameError, Observations, Provider, Source, Subscription, Upstream};
 use crate::Result;
@@ -25,8 +26,15 @@ impl Pyth {
         observations: &mut Observations,
     ) -> std::result::Result<(), FrameError> {
         let message: PythFrame = serde_json::from_slice(bytes).map_err(|_| FrameError::Invalid)?;
-        if message.kind == Some("subscriptionError") {
+        if matches!(message.kind, Some("error" | "subscriptionError")) {
             return Err(FrameError::Rejected);
+        }
+        if let Some(mut ignored) = message.ignored_invalid_feed_ids {
+            ignored.retain(|_, feeds| feeds.as_array().is_some_and(|feeds| !feeds.is_empty()));
+            if !ignored.is_empty() {
+                let feeds = Value::Object(ignored);
+                warn!(%feeds, "Pyth skipped catalog feeds");
+            }
         }
         let Some(payload) = message.parsed else {
             return Ok(());
@@ -48,10 +56,11 @@ impl Pyth {
 }
 
 impl Subscription {
-    pub(super) fn pyth(
+    fn pyth(
         upstream: Arc<Upstream>,
         channel: &str,
         ids: Vec<u32>,
+        ignore_invalid_feeds: bool,
         accounts: &mut Vec<Feed>,
     ) -> Result<Self> {
         let request = json!({
@@ -61,6 +70,7 @@ impl Subscription {
             "properties": ["price"],
             "formats": ["solana"],
             "channel": channel,
+            "ignoreInvalidFeeds": ignore_invalid_feeds,
         })
         .to_string();
         let millis = match channel {
@@ -79,42 +89,63 @@ impl Subscription {
     }
 }
 
+pub(super) enum Selection<'a> {
+    Catalog,
+    Subset {
+        channel: Option<&'a str>,
+        names: &'a [&'a str],
+    },
+}
+
+impl Selection<'_> {
+    pub(super) async fn subscriptions(
+        self,
+        upstream: Arc<Upstream>,
+        accounts: &mut Vec<Feed>,
+    ) -> Result<Vec<Subscription>> {
+        let symbols: Vec<PythSymbol> =
+            serde_json::from_str(include_str!("../../pyth_lazer_list.json"))?;
+        match self {
+            Self::Catalog => {
+                let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+                for symbol in symbols {
+                    let channel = symbol.min_channel.ok_or("catalog symbol lacks a channel")?;
+                    groups
+                        .entry(channel)
+                        .or_default()
+                        .push(symbol.pyth_lazer_id);
+                }
+                groups
+                    .into_iter()
+                    .map(|(channel, ids)| {
+                        Subscription::pyth(Arc::clone(&upstream), &channel, ids, true, accounts)
+                    })
+                    .collect()
+            }
+            Self::Subset { channel, names } => {
+                let ids = match feed_ids(&symbols, names) {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        // Resolve the whole subscription against one catalog.
+                        let symbols = fetch_symbols().await?;
+                        feed_ids(&symbols, names)
+                            .map_err(|name| format!("unknown Pyth feed: {name}"))?
+                    }
+                };
+                let channel = channel.unwrap_or("fixed_rate@50ms");
+                Ok(vec![Subscription::pyth(
+                    upstream, channel, ids, false, accounts,
+                )?])
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct PythSymbol {
     name: String,
     pyth_lazer_id: u32,
     min_channel: Option<String>,
-}
-
-pub(super) async fn groups(
-    catalog: bool,
-    channel: Option<&str>,
-    names: &[&str],
-) -> Result<BTreeMap<String, Vec<u32>>> {
-    let symbols =
-        serde_json::from_str::<Vec<PythSymbol>>(include_str!("../../pyth_lazer_list.json"))?;
-    if catalog {
-        let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for symbol in symbols {
-            let channel = symbol.min_channel.ok_or("catalog symbol lacks a channel")?;
-            groups
-                .entry(channel)
-                .or_default()
-                .push(symbol.pyth_lazer_id);
-        }
-        return Ok(groups);
-    }
-
-    let ids = match feed_ids(&symbols, names) {
-        Ok(ids) => ids,
-        Err(_) => {
-            // Resolve the whole subscription against one catalog.
-            let symbols = fetch_symbols().await?;
-            feed_ids(&symbols, names).map_err(|name| format!("unknown Pyth feed: {name}"))?
-        }
-    };
-    let channel = channel.unwrap_or("fixed_rate@50ms").to_owned();
-    Ok(BTreeMap::from([(channel, ids)]))
 }
 
 fn feed_ids<'a>(
@@ -143,9 +174,11 @@ async fn fetch_symbols() -> Result<Vec<PythSymbol>> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PythFrame<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
+    ignored_invalid_feed_ids: Option<Map<String, Value>>,
     #[serde(borrow)]
     parsed: Option<PythPayload<'a>>,
 }
