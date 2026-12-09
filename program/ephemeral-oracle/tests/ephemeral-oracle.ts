@@ -1,5 +1,6 @@
 import * as anchor from "@coral-xyz/anchor";
 import {Program, web3} from "@coral-xyz/anchor";
+import { strict as assert } from "assert";
 import { EphemeralOracle } from "../target/types/ephemeral_oracle";
 
 describe("ephemeral-oracle", () => {
@@ -66,6 +67,54 @@ describe("ephemeral-oracle", () => {
       priceUpdate: exampleFeedAddress,
     }).rpc();
     console.log("Use price transaction   signature", tx);
+  });
+
+  /** Proves that a batch updates both feeds or leaves both untouched on failure. */
+  it("Updates both price feeds atomically", async () => {
+    const { connection, publicKey, wallet } = provider;
+    const timestampNs = new anchor.BN(Date.now()).muln(1_000_000);
+    type FeedUpdate = anchor.IdlTypes<EphemeralOracle>["feedUpdate"];
+    const feeds: (FeedUpdate & { pubkey: web3.PublicKey })[] = [
+      { pubkey: exampleFeedAddress, provider: { stork: {} }, symbol: "SOLUSD", timestampNs, price: new anchor.BN(2_000_000) },
+      { pubkey: exampleFeedAddress2, provider: { pyth: {} }, symbol: "6", timestampNs, price: new anchor.BN(3_000_000) },
+    ];
+    feeds.sort((left, right) => Buffer.compare(left.pubkey.toBuffer(), right.pubkey.toBuffer()));
+    const addresses = feeds.map(({ pubkey }) => pubkey);
+    const accounts = addresses.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true }));
+    const updates = feeds.map(({ pubkey, ...update }) => update);
+
+    await program.methods.updatePriceFeeds(updates)
+      .accounts({ payer: publicKey })
+      .remainingAccounts(accounts)
+      .rpc({ commitment: "confirmed" });
+
+    const before = await connection.getMultipleAccountsInfo(addresses, "confirmed");
+    const feedData = before.map((account, index) => {
+      assert.ok(account);
+      const feed = program.coder.accounts.decode("priceUpdateV3", account.data);
+      assert.equal(feed.priceMessage.price.toString(), updates[index].price.toString());
+      return account.data;
+    });
+
+    const [first, second] = updates;
+    // Keep the account order and timestamp valid so the first row writes before the second fails.
+    const invalid = [{ ...first, price: first.price.addn(1) }, { ...second, symbol: "wrong-symbol" }];
+    const transaction = await program.methods.updatePriceFeeds(invalid)
+      .accounts({ payer: publicKey })
+      .remainingAccounts(accounts)
+      .transaction();
+    const block = await connection.getLatestBlockhash("confirmed");
+    transaction.feePayer = publicKey;
+    transaction.recentBlockhash = block.blockhash;
+    const signed = await wallet.signTransaction(transaction);
+    const signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: true });
+    const { value } = await connection.confirmTransaction({ ...block, signature }, "confirmed");
+    const invalidBatch = program.idl.errors?.find(({ name }) => name === "invalidBatch");
+    assert.ok(invalidBatch);
+    assert.deepEqual(value.err, { InstructionError: [0, { Custom: invalidBatch.code }] });
+
+    const after = await connection.getMultipleAccountsInfo(addresses, "confirmed");
+    assert.deepEqual(after.map((account) => account?.data), feedData);
   });
 
   it("Delegate price feed 1!", async () => {
