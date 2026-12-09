@@ -35,11 +35,15 @@ impl Subscription {
         endpoint: &str,
     ) -> Result<()> {
         let url = Url::parse(endpoint)?;
-        let host = url.host_str().ok_or("missing WebSocket host")?;
+        // The brackets in an IPv6 URL are not part of the TCP or TLS host.
+        let host = url
+            .host_str()
+            .ok_or("missing WebSocket host")?
+            .trim_matches(['[', ']']);
         let port = url
             .port_or_known_default()
             .ok_or("missing WebSocket port")?;
-        let mut request = url.clone().try_into_request()?;
+        let mut request = (&url).try_into_request()?;
         request
             .headers_mut()
             .insert("AUTHORIZATION", HeaderValue::from_str(&self.upstream.auth)?);
@@ -61,7 +65,11 @@ impl Subscription {
         websocket
             .write(self.request.as_bytes(), PayloadType::Text)
             .await?;
-        info!(host, feeds = self.source.len(), "Subscribed to oracle feed");
+        info!(
+            host,
+            feeds = self.source.len(),
+            "Requested oracle feed subscription"
+        );
 
         let mut bytes = BytesMut::new();
         let mut observations = Observations {

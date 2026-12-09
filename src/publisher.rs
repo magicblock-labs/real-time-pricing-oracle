@@ -161,15 +161,18 @@ impl<'a> Batches<'a> {
 
     async fn recover_rejected(&mut self, rpc: &RpcClient, latest: &Latest) -> Result<()> {
         let indices: Vec<_> = self.selected.iter().map(|&(index, _)| index).collect();
-        if let Err(error) = check_accounts(rpc, self.feeds, &indices, &mut self.enabled).await {
-            warn!(%error, "Could not recheck rejected batch accounts");
-        }
+        let retry = match check_accounts(rpc, self.feeds, &indices, &mut self.enabled).await {
+            // Do not replay a known-bad batch unchanged.
+            Ok(()) => indices.iter().any(|&index| !self.enabled[index]),
+            Err(error) => {
+                warn!(%error, "Could not recheck rejected batch accounts");
+                true
+            }
+        };
         if !self.enabled.contains(&true) {
             return Err(NO_ACTIVE_FEEDS.into());
         }
-        // An invalid account aborts the entire batch. Only retry when the
-        // recheck actually removed an account; don't replay a known-bad batch.
-        if indices.iter().any(|&index| !self.enabled[index]) {
+        if retry {
             self.restore_enabled(latest);
         }
         Ok(())
