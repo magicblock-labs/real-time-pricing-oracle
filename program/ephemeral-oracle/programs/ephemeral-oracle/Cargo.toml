@@ -18,6 +18,7 @@ no-log-ix-name = []
 idl-build = ["anchor-lang/idl-build"]
 
 [dependencies]
-anchor-lang = "=0.31.1"
-ephemeral-rollups-sdk = { version = "0.2.4", features = ["anchor"] }
-pyth-solana-receiver-sdk = "=1.0.1"
+anchor-lang = "1.2.2"
+borsh = { version = "1.8.1", features = ["unstable__schema"] }
+ephemeral-rollups-sdk = { version = "0.20.0", features = ["anchor"] }
+pyth-solana-receiver-sdk = "2.0.0"

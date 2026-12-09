@@ -1,5 +1,6 @@
 import * as anchor from "@coral-xyz/anchor";
 import {Program, web3} from "@coral-xyz/anchor";
+import { strict as assert } from "assert";
 import { EphemeralOracle } from "../target/types/ephemeral_oracle";
 
 describe("ephemeral-oracle", () => {
@@ -18,9 +19,9 @@ describe("ephemeral-oracle", () => {
 
   const providerEphemeralRollup = new anchor.AnchorProvider(
       new anchor.web3.Connection(
-          process.env.PROVIDER_ENDPOINT || "https://devnet.magicblock.app/",
+          process.env.PROVIDER_ENDPOINT || provider.connection.rpcEndpoint,
           {
-            wsEndpoint: process.env.WS_ENDPOINT || "wss://devnet.magicblock.app/",
+            wsEndpoint: process.env.WS_ENDPOINT,
           }
       ),
       anchor.Wallet.local()
@@ -35,7 +36,7 @@ describe("ephemeral-oracle", () => {
   });
 
   it("Initialize price feed 2!", async () => {
-    const tx = await program.methods.initializePriceFeed("pyth-lazer", "1", Array.from(exampleFeedAddress2.toBytes()), 8).accounts({
+    const tx = await program.methods.initializePriceFeed("pyth-lazer", "6", Array.from(exampleFeedAddress2.toBytes()), 8).accounts({
       payer: anchor.getProvider().publicKey,
     }).rpc();
     console.log("Initialize price feed signature", tx);
@@ -46,7 +47,7 @@ describe("ephemeral-oracle", () => {
       symbol: "SOLUSD",
       id: Array(32).fill(0),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -59,6 +60,61 @@ describe("ephemeral-oracle", () => {
       payer: anchor.getProvider().publicKey,
     }).rpc();
     console.log("Update price feed signature", tx);
+  });
+
+  it("Get SOL/USD price from Stork!", async () => {
+    const tx = await program.methods.sample().accounts({
+      priceUpdate: exampleFeedAddress,
+    }).rpc();
+    console.log("Use price transaction   signature", tx);
+  });
+
+  /** Proves that a batch updates both feeds or leaves both untouched on failure. */
+  it("Updates both price feeds atomically", async () => {
+    const { connection, publicKey, wallet } = provider;
+    const timestampNs = new anchor.BN(Date.now()).muln(1_000_000);
+    type FeedUpdate = anchor.IdlTypes<EphemeralOracle>["feedUpdate"];
+    const feeds: (FeedUpdate & { pubkey: web3.PublicKey })[] = [
+      { pubkey: exampleFeedAddress, provider: { stork: {} }, symbol: "SOLUSD", timestampNs, price: new anchor.BN(2_000_000) },
+      { pubkey: exampleFeedAddress2, provider: { pyth: {} }, symbol: "6", timestampNs, price: new anchor.BN(3_000_000) },
+    ];
+    feeds.sort((left, right) => Buffer.compare(left.pubkey.toBuffer(), right.pubkey.toBuffer()));
+    const addresses = feeds.map(({ pubkey }) => pubkey);
+    const accounts = addresses.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true }));
+    const updates = feeds.map(({ pubkey, ...update }) => update);
+
+    await program.methods.updatePriceFeeds(updates)
+      .accounts({ payer: publicKey })
+      .remainingAccounts(accounts)
+      .rpc({ commitment: "confirmed" });
+
+    const before = await connection.getMultipleAccountsInfo(addresses, "confirmed");
+    const feedData = before.map((account, index) => {
+      assert.ok(account);
+      const feed = program.coder.accounts.decode("priceUpdateV3", account.data);
+      assert.equal(feed.priceMessage.price.toString(), updates[index].price.toString());
+      return account.data;
+    });
+
+    const [first, second] = updates;
+    // Keep the account order and timestamp valid so the first row writes before the second fails.
+    const invalid = [{ ...first, price: first.price.addn(1) }, { ...second, symbol: "wrong-symbol" }];
+    const transaction = await program.methods.updatePriceFeeds(invalid)
+      .accounts({ payer: publicKey })
+      .remainingAccounts(accounts)
+      .transaction();
+    const block = await connection.getLatestBlockhash("confirmed");
+    transaction.feePayer = publicKey;
+    transaction.recentBlockhash = block.blockhash;
+    const signed = await wallet.signTransaction(transaction);
+    const signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: true });
+    const { value } = await connection.confirmTransaction({ ...block, signature }, "confirmed");
+    const invalidBatch = program.idl.errors?.find(({ name }) => name === "invalidBatch");
+    assert.ok(invalidBatch);
+    assert.deepEqual(value.err, { InstructionError: [0, { Custom: invalidBatch.code }] });
+
+    const after = await connection.getMultipleAccountsInfo(addresses, "confirmed");
+    assert.deepEqual(after.map((account) => account?.data), feedData);
   });
 
   it("Delegate price feed 1!", async () => {
@@ -95,7 +151,7 @@ describe("ephemeral-oracle", () => {
       symbol: "SOLUSD",
       id: Array.from(exampleFeedAddress.toBytes()),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -116,7 +172,7 @@ describe("ephemeral-oracle", () => {
       symbol: "6",
       id: Array.from(exampleFeedAddress2.toBytes()),
       temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()),
+        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
         quantizedValue: new anchor.BN(1000000)
       },
       publisherMerkleRoot: Array(32).fill(0),
@@ -132,14 +188,8 @@ describe("ephemeral-oracle", () => {
     console.log("Update price feed signature", tx);
   });
 
-  it("Get SOL/USD price from Stork!", async () => {
-    const tx = await program.methods.sample().accounts({
-      priceUpdate: exampleFeedAddress,
-    }).rpc();
-    console.log("Use price transaction   signature", tx);
-  });
-
-  it("Get SOL/USD price Pyth!", async () => {
+  it("Get SOL/USD price Pyth!", async function () {
+    if (!process.env.PROVIDER_ENDPOINT) this.skip();
     console.log("price feed id", exampleFeedAddress2.toBase58());
     const tx = await ephemeralProgram.methods.sample().accounts({
       priceUpdate: exampleFeedAddress2,
