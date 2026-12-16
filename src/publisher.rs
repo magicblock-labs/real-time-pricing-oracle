@@ -13,7 +13,7 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_signer::Signer;
-use solana_transaction::{Message, Transaction};
+use solana_transaction::Transaction;
 use tokio::time::{self, MissedTickBehavior};
 use tracing::{info, warn};
 
@@ -26,7 +26,6 @@ use crate::{
 use self::submit::Outcome;
 
 const NO_ACTIVE_FEEDS: &str = "no configured price feeds are available on the target";
-const MAX_TX_BYTES: u64 = 1_232;
 const MAX_FUTURE_DRIFT_SECS: u64 = 60;
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_BATCHES_PER_TICK: usize = 16;
@@ -148,8 +147,8 @@ impl<'a> Batches<'a> {
             .any(|(slot, &enabled)| enabled && matches!(slot, Slot::Pending(_)))
     }
 
-    /// Selects pending enabled feeds from a single provider up to `self.limit` and Solana's
-    /// 1,232-byte wire limit, grouping Pyth feeds that share one signed `SolanaMessage`. Keeping
+    /// Selects pending enabled feeds from a single provider up to `self.limit`, grouping Pyth
+    /// feeds that share one signed `SolanaMessage` so each signature is verified once. Keeping
     /// Pyth and Stork in separate transactions prevents one failing provider from rolling back the
     /// other. Returns the signed transaction ready to submit.
     fn take_transaction(
@@ -186,17 +185,11 @@ impl<'a> Batches<'a> {
             }
             batch_is_pyth = Some(obs_is_pyth);
 
-            // Collect the atomic unit: either all pending feeds sharing one Pyth SolanaMessage,
-            // or a single Stork update.
-            let mut group = Vec::new();
             match obs {
                 Observation::Pyth { message, .. } => {
                     let target_msg = Arc::clone(message);
-                    let remaining = self.limit - self.selected.len();
+                    let mut group = Vec::new();
                     for &candidate in &self.order {
-                        if group.len() >= remaining {
-                            break;
-                        }
                         if visited[candidate] || !self.enabled[candidate] {
                             continue;
                         }
@@ -211,51 +204,26 @@ impl<'a> Batches<'a> {
                             }
                         }
                     }
+
+                    let remaining = self.limit - self.selected.len();
+                    if group.len() > remaining {
+                        if !self.selected.is_empty() {
+                            // Keep this SolanaMessage intact for the next tx instead of verifying it twice.
+                            resume_cursor.get_or_insert(pos);
+                            break;
+                        }
+                        group.truncate(remaining);
+                        resume_cursor.get_or_insert(pos);
+                    }
+                    for &(idx, _) in &group {
+                        visited[idx] = true;
+                    }
+                    self.selected.extend(group);
                 }
                 Observation::Stork(_) => {
-                    group.push((index, obs.clone()));
+                    visited[index] = true;
+                    self.selected.push((index, obs.clone()));
                 }
-            }
-
-            for &(idx, _) in &group {
-                visited[idx] = true;
-            }
-
-            let prev_len = self.selected.len();
-            self.selected.extend_from_slice(&group);
-            if fits_in_tx(payer_key, budget, self.feeds, &self.selected, hash) {
-                continue;
-            }
-
-            self.selected.truncate(prev_len);
-            if !self.selected.is_empty() {
-                // Resume from the first excluded feed on the next flush so tail feeds cannot starve.
-                resume_cursor.get_or_insert(pos);
-                break;
-            }
-
-            // Defensive fallback if a single Pyth message had more feeds than fit in 1,232 bytes:
-            // include as many feeds from that message as fit, or drop if even 1 exceeds the limit.
-            while !group.is_empty() {
-                group.pop();
-                if group.is_empty() {
-                    break;
-                }
-                self.selected.extend_from_slice(&group);
-                if fits_in_tx(payer_key, budget, self.feeds, &self.selected, hash) {
-                    break;
-                }
-                self.selected.clear();
-            }
-            if self.selected.is_empty() {
-                warn!(
-                    feed = %self.feeds[index].symbol,
-                    "Dropping oversized oracle observation that exceeds 1,232-byte transaction limit"
-                );
-                inbox.slots[index] = Slot::Taken(obs.timestamp_ns());
-            } else {
-                resume_cursor.get_or_insert(pos);
-                break;
             }
         }
         if let Some(pos) = resume_cursor {
@@ -389,18 +357,6 @@ fn build_batch_instructions(
         ));
     }
     ixs
-}
-
-fn fits_in_tx(
-    payer: Pubkey,
-    budget: &Instruction,
-    feeds: &[Feed],
-    selected: &[(usize, Observation)],
-    hash: Hash,
-) -> bool {
-    let ixs = build_batch_instructions(payer, budget, feeds, selected);
-    let tx = Transaction::new_unsigned(Message::new_with_blockhash(&ixs, Some(&payer), &hash));
-    wincode::serialized_size(&tx).is_ok_and(|size| size <= MAX_TX_BYTES)
 }
 
 struct Stats {
@@ -603,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn fits_12_pyth_feeds_in_one_legacy_tx_and_splits_stork_under_1232_bytes() {
+    fn packs_full_catalog_pyth_batch_in_one_tx_and_preserves_message_boundaries() {
         let payer = Keypair::new();
         let budget = ComputeBudgetInstruction::set_compute_unit_limit(1_000_000);
         let budget = Instruction {
@@ -612,13 +568,13 @@ mod tests {
             data: budget.data,
         };
 
-        // 12 Pyth feeds in one signed message must fit inside 1,232 bytes.
-        let pyth_feeds: Vec<Feed> = (1..=12u32)
+        // 125 Pyth feeds in one signed message fit in a single ER batch (default limit = 127).
+        let pyth_feeds: Vec<Feed> = (1..=125u32)
             .map(|id| Feed::new(FeedKind::Pyth(id), id.to_string()).unwrap())
             .collect();
         let latest = Latest::new(pyth_feeds.len());
-        let shared = dummy_pyth_message(12);
-        let obs: Vec<_> = (0..12)
+        let shared = dummy_pyth_message(125);
+        let obs: Vec<_> = (0..125)
             .map(|idx| {
                 (
                     idx,
@@ -636,54 +592,60 @@ mod tests {
         let mut batches = Batches {
             feeds: &pyth_feeds,
             order,
-            enabled: vec![true; 12],
+            enabled: vec![true; 125],
             selected: Vec::new(),
             cursor: 0,
-            limit: 12,
+            limit: 127,
         };
-        let tx = batches
+        assert!(batches
             .take_transaction(&payer, &budget, Hash::new_unique(), &latest)
-            .expect("12-feed Pyth tx must build");
-        assert_eq!(batches.selected.len(), 12);
-        assert!(wincode::serialized_size(&tx).unwrap() <= MAX_TX_BYTES);
+            .is_some());
+        assert_eq!(batches.selected.len(), 125);
         assert!(!batches.has_pending(&latest));
 
-        // 6 Stork feeds must split cleanly across two <=1,232-byte txs.
-        let stork_names = ["BTCUSD", "ETHUSD", "SOLUSD", "SUIUSD", "AVAXUSD", "DOGEUSD"];
-        let stork_feeds: Vec<Feed> = stork_names
-            .iter()
-            .map(|name| Feed::new(FeedKind::Stork, (*name).into()).unwrap())
+        // Two 4-feed Pyth messages under limit=6 stay whole across two txs (never verifying a message twice).
+        let split_feeds: Vec<Feed> = (1..=8u32)
+            .map(|id| Feed::new(FeedKind::Pyth(id), id.to_string()).unwrap())
             .collect();
-        let stork_latest = Latest::new(stork_feeds.len());
-        let stork_obs: Vec<_> = (0..stork_feeds.len())
-            .map(|i| (i, dummy_stork(1_700_000_000_000_000_000)))
+        let split_latest = Latest::new(8);
+        let msg_a = dummy_pyth_message(4);
+        let msg_b = dummy_pyth_message(4);
+        let split_obs: Vec<_> = (0..8)
+            .map(|i| {
+                (
+                    i,
+                    Observation::Pyth {
+                        timestamp_ns: 1_700_000_000_000_000_000,
+                        message: if i < 4 {
+                            Arc::clone(&msg_a)
+                        } else {
+                            Arc::clone(&msg_b)
+                        },
+                    },
+                )
+            })
             .collect();
-        stork_latest.record(&stork_obs);
-
-        let mut s_order: Vec<_> = (0..stork_feeds.len()).collect();
-        s_order.sort_unstable_by_key(|&i| stork_feeds[i].address);
-        let mut stork_batches = Batches {
-            feeds: &stork_feeds,
-            order: s_order,
-            enabled: vec![true; stork_feeds.len()],
+        split_latest.record(&split_obs);
+        let mut split_order: Vec<_> = (0..8).collect();
+        split_order.sort_unstable_by_key(|&i| split_feeds[i].address);
+        let mut split_batches = Batches {
+            feeds: &split_feeds,
+            order: split_order,
+            enabled: vec![true; 8],
             selected: Vec::new(),
             cursor: 0,
-            limit: 12,
+            limit: 6,
         };
-        let tx1 = stork_batches
-            .take_transaction(&payer, &budget, Hash::new_unique(), &stork_latest)
-            .expect("first Stork batch");
-        assert!(wincode::serialized_size(&tx1).unwrap() <= MAX_TX_BYTES);
-        let count1 = stork_batches.selected.len();
-        assert!((1..stork_feeds.len()).contains(&count1));
-        assert!(stork_batches.has_pending(&stork_latest));
-
-        let tx2 = stork_batches
-            .take_transaction(&payer, &budget, Hash::new_unique(), &stork_latest)
-            .expect("second Stork batch");
-        assert!(wincode::serialized_size(&tx2).unwrap() <= MAX_TX_BYTES);
-        assert_eq!(count1 + stork_batches.selected.len(), stork_feeds.len());
-        assert!(!stork_batches.has_pending(&stork_latest));
+        assert!(split_batches
+            .take_transaction(&payer, &budget, Hash::new_unique(), &split_latest)
+            .is_some());
+        assert_eq!(split_batches.selected.len(), 4);
+        assert!(split_batches.has_pending(&split_latest));
+        assert!(split_batches
+            .take_transaction(&payer, &budget, Hash::new_unique(), &split_latest)
+            .is_some());
+        assert_eq!(split_batches.selected.len(), 4);
+        assert!(!split_batches.has_pending(&split_latest));
     }
 
     #[test]
@@ -741,7 +703,7 @@ mod tests {
             data: budget.data,
         };
 
-        // 5 Stork feeds where 4 fit in 1,232B: refreshing all 5 every round must still serve all 5.
+        // 5 Stork feeds with limit=4: refreshing all 5 every round must still serve all 5.
         let names = ["BTCUSD", "ETHUSD", "SOLUSD", "SUIUSD", "AVAXUSD"];
         let feeds: Vec<Feed> = names
             .iter()
@@ -756,7 +718,7 @@ mod tests {
             enabled: vec![true; feeds.len()],
             selected: Vec::new(),
             cursor: 0,
-            limit: 12,
+            limit: 4,
         };
 
         let mut seen = vec![false; feeds.len()];

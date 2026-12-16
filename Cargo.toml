@@ -33,4 +33,3 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls1
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
-wincode = "0.6.3"

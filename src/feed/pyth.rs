@@ -14,9 +14,9 @@ use super::{
 };
 use crate::Result;
 
-/// Bounds each Pyth Lazer `SolanaMessage` so `[ComputeBudget, Ed25519, update_pyth_feeds]`
-/// fits comfortably within Solana's 1,232-byte legacy transaction limit.
-pub(super) const MAX_FEEDS_PER_SUBSCRIPTION: usize = 12;
+/// Bounds each Pyth Lazer `SolanaMessage` to the maximum feed accounts that fit in one legacy tx
+/// (`255 - 6` static accounts = 249, also within Pyth's `u8` feed count).
+pub(super) const MAX_FEEDS_PER_SUBSCRIPTION: usize = 249;
 
 const SOLANA_FORMAT_MAGIC: u32 = 2_182_742_457;
 const PAYLOAD_FORMAT_MAGIC: u32 = 2_479_346_549;
@@ -396,23 +396,38 @@ mod tests {
     }
 
     #[test]
-    fn chunks_large_catalog_subscriptions_to_fit_solana_tx() {
+    fn chunks_subscriptions_only_above_batch_size() {
         let upstream = Arc::new(Upstream {
             urls: vec!["wss://example.com".into()],
             auth: "Bearer x".into(),
         });
-        let ids: Vec<u32> = (1..=30).collect();
+        let ids: Vec<u32> = (1..=125).collect();
         let mut accounts = Vec::new();
+        // Default batch_size (127) keeps all 125 feeds in one Pyth subscription.
         let sub = Subscription::pyth(
-            upstream,
+            Arc::clone(&upstream),
             "fixed_rate@200ms",
-            ids,
-            MAX_FEEDS_PER_SUBSCRIPTION,
+            ids.clone(),
+            127,
             true,
             &mut accounts,
         )
         .unwrap();
-        assert_eq!(sub.requests.len(), 3); // 12 + 12 + 6
-        assert_eq!(accounts.len(), 30);
+        assert_eq!(sub.requests.len(), 1);
+        assert_eq!(accounts.len(), 125);
+
+        // Smaller batch_size chunks cleanly across subscriptionIds on the same WebSocket.
+        let mut chunked_accounts = Vec::new();
+        let chunked = Subscription::pyth(
+            upstream,
+            "fixed_rate@200ms",
+            ids,
+            50,
+            true,
+            &mut chunked_accounts,
+        )
+        .unwrap();
+        assert_eq!(chunked.requests.len(), 3); // 50 + 50 + 25
+        assert_eq!(chunked_accounts.len(), 125);
     }
 }

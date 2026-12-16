@@ -29,8 +29,7 @@ cargo run --release -- --ws-urls "ws_url1,ws_url2" --cluster "$ER_RPC_URL" --cat
 ```
 
 `--catalog` subscribes to the checked-in Pyth feeds at their configured cadences
-(chunked to at most 12 feeds per Pyth subscription so every signed
-`SolanaMessage` fits inside Solana's 1,232-byte legacy transaction limit).
+(chunked only when a channel exceeds `ORACLE_BATCH_SIZE`).
 To publish a subset, use `--price-feeds BTCUSD,SOLUSD` instead; this defaults to
 the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints. To
 include Stork in the same publisher, set `ORACLE_STORK_WS_URLS`,
@@ -54,8 +53,7 @@ disabled feeds every 30 s so recovered feeds resume automatically without
 restarting. It also retries with a fresh blockhash when the original
 transaction is known not to have landed and cannot still execute.
 
-`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 12;
-transactions are also bounded to Solana's 1,232-byte legacy wire limit).
+`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 127).
 `ORACLE_COMPUTE_UNITS` sets the compute limit per transaction (default 1,000,000).
 Validate those limits on a disposable V2 validator before switching a target.
 

@@ -46,12 +46,13 @@ pub struct Args {
     pub stork_auth_header: Option<String>,
     #[arg(long, env = "ORACLE_STORK_PRICE_FEEDS", value_delimiter = ',')]
     pub stork_price_feeds: Vec<String>,
-    /// Maximum number of feeds per transaction (transactions are also bounded to 1,232 bytes).
+    /// Maximum number of feeds in a transaction; reduce if required by the target.
+    // Legacy allows 255 keys, including payer, compute budget, ed25519, oracle, pyth_storage, and sysvar_instructions.
     #[arg(
         long,
         env = "ORACLE_BATCH_SIZE",
-        default_value_t = 12,
-        value_parser = clap::value_parser!(u32).range(1..=252)
+        default_value_t = 127,
+        value_parser = clap::value_parser!(u32).range(1..=249)
     )]
     pub batch_size: u32,
     #[arg(
