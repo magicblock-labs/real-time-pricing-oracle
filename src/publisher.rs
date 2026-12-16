@@ -18,7 +18,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::{
-    feed::{Feed, FeedKind, Observation, StorkSignedPrice},
+    feed::{Feed, FeedKind, Observation},
     instructions::{self, FEED_DISCRIMINATOR, ID},
     Result,
 };
@@ -30,7 +30,6 @@ const MAX_FUTURE_DRIFT_SECS: u64 = 60;
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_BATCHES_PER_TICK: usize = 16;
 
-/// One pending verified observation and one timestamp watermark per configured feed.
 pub struct Latest(Mutex<Inbox>);
 
 struct Inbox {
@@ -43,7 +42,6 @@ struct Inbox {
 enum Slot {
     Empty,
     Pending(Observation),
-    // Keep the watermark after taking a sample, even if the send fails.
     Taken(u64),
 }
 
@@ -69,8 +67,6 @@ impl Latest {
         let mut accepted = false;
         for (index, obs) in observations {
             let ts = obs.timestamp_ns();
-            // Reject far-future timestamps before advancing the watermark so one bogus frame
-            // cannot suppress subsequent legitimate updates.
             if max_ts_ns.is_some_and(|max_ts| ts > max_ts) {
                 warn!(
                     feed_index = index,
@@ -103,7 +99,6 @@ impl Latest {
     }
 }
 
-/// Owns the target's enabled feed set, reusable batch, and round-robin cursor.
 struct Batches<'a> {
     feeds: &'a [Feed],
     order: Vec<usize>,
@@ -147,10 +142,6 @@ impl<'a> Batches<'a> {
             .any(|(slot, &enabled)| enabled && matches!(slot, Slot::Pending(_)))
     }
 
-    /// Selects pending enabled feeds from a single provider up to `self.limit`, grouping Pyth
-    /// feeds that share one signed `SolanaMessage` so each signature is verified once. Keeping
-    /// Pyth and Stork in separate transactions prevents one failing provider from rolling back the
-    /// other. Returns the signed transaction ready to submit.
     fn take_transaction(
         &mut self,
         payer: &Keypair,
@@ -208,7 +199,6 @@ impl<'a> Batches<'a> {
                     let remaining = self.limit - self.selected.len();
                     if group.len() > remaining {
                         if !self.selected.is_empty() {
-                            // Keep this SolanaMessage intact for the next tx instead of verifying it twice.
                             resume_cursor.get_or_insert(pos);
                             break;
                         }
@@ -256,8 +246,6 @@ impl<'a> Batches<'a> {
                 continue;
             }
             let slot = &mut inbox.slots[*index];
-            // Taking the batch left this watermark. A newer observation may
-            // already have replaced it while the RPC was in flight.
             let Slot::Taken(timestamp) = *slot else {
                 continue;
             };
@@ -271,7 +259,6 @@ impl<'a> Batches<'a> {
         let indices: Vec<_> = self.selected.iter().map(|&(index, _)| index).collect();
         let retry = match check_accounts(rpc, self.feeds, &indices, &mut self.enabled, false).await
         {
-            // Do not replay a known-bad batch unchanged.
             Ok(()) => indices.iter().any(|&index| !self.enabled[index]),
             Err(error) => {
                 warn!(%error, "Could not recheck rejected batch accounts");
@@ -311,50 +298,40 @@ fn build_batch_instructions(
     feeds: &[Feed],
     selected: &[(usize, Observation)],
 ) -> Vec<Instruction> {
-    let mut pyth_msgs: Vec<&Arc<Vec<u8>>> = Vec::new();
-    let mut pyth_targets: Vec<(&Feed, u32)> = Vec::new();
-    let mut stork_updates: Vec<(&Feed, &StorkSignedPrice)> = Vec::new();
-
-    for (index, obs) in selected {
-        let feed = &feeds[*index];
-        match (feed.kind, obs) {
-            (FeedKind::Pyth(feed_id), Observation::Pyth { message, .. }) => {
-                if !pyth_msgs
-                    .iter()
-                    .any(|existing| Arc::ptr_eq(existing, message))
-                {
-                    pyth_msgs.push(message);
-                }
-                pyth_targets.push((feed, feed_id));
-            }
-            (FeedKind::Stork, Observation::Stork(update)) => {
-                stork_updates.push((feed, update));
-            }
-            _ => unreachable!("feed kind and observation variant always match"),
-        }
-    }
-
-    let mut ixs = Vec::with_capacity(4);
+    let mut ixs = Vec::with_capacity(3);
     ixs.push(budget.clone());
-    if !pyth_targets.is_empty() {
-        let msg_slices: Vec<&[u8]> = pyth_msgs.iter().map(|msg| msg.as_slice()).collect();
-        let ed_ix_index = ixs.len() as u16;
-        let update_ix_index = ed_ix_index + 1;
-        let [ed, update] = instructions::build_pyth_instructions(
-            payer,
-            &msg_slices,
-            &pyth_targets,
-            ed_ix_index,
-            update_ix_index,
-        );
-        ixs.push(ed);
-        ixs.push(update);
-    }
-    if !stork_updates.is_empty() {
-        ixs.push(instructions::update_stork_feeds(
-            payer,
-            stork_updates.into_iter(),
-        ));
+    match selected.first() {
+        Some((_, Observation::Pyth { .. })) => {
+            let mut pyth_msgs: Vec<&Arc<Vec<u8>>> = Vec::new();
+            let mut pyth_targets: Vec<(&Feed, u32)> = Vec::with_capacity(selected.len());
+            for (index, obs) in selected {
+                let feed = &feeds[*index];
+                if let (FeedKind::Pyth(feed_id), Observation::Pyth { message, .. }) =
+                    (feed.kind, obs)
+                {
+                    if !pyth_msgs
+                        .iter()
+                        .any(|existing| Arc::ptr_eq(existing, message))
+                    {
+                        pyth_msgs.push(message);
+                    }
+                    pyth_targets.push((feed, feed_id));
+                }
+            }
+            let msg_slices: Vec<&[u8]> = pyth_msgs.iter().map(|msg| msg.as_slice()).collect();
+            let [ed, update] =
+                instructions::build_pyth_instructions(payer, &msg_slices, &pyth_targets, 1, 2);
+            ixs.push(ed);
+            ixs.push(update);
+        }
+        Some((_, Observation::Stork(_))) => {
+            let updates = selected.iter().map(|(index, obs)| match obs {
+                Observation::Stork(update) => (&feeds[*index], update),
+                Observation::Pyth { .. } => unreachable!("providers are batched separately"),
+            });
+            ixs.push(instructions::update_stork_feeds(payer, updates));
+        }
+        None => {}
     }
     ixs
 }
@@ -431,7 +408,6 @@ pub async fn publish(
     let mut last_reprobe = Instant::now();
     let mut stats = Stats::new();
     let budget = ComputeBudgetInstruction::set_compute_unit_limit(config.compute_units);
-    // The budget interface still emits Solana 3 instructions; this builder has no accounts.
     let budget = Instruction {
         program_id: budget.program_id,
         accounts: Vec::new(),
@@ -537,6 +513,7 @@ async fn check_accounts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::StorkSignedPrice;
 
     fn dummy_pyth_message(feed_count: usize) -> Arc<Vec<u8>> {
         let payload_len = 14 + 14 * feed_count;

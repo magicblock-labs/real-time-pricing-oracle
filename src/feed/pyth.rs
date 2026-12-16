@@ -5,6 +5,10 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use pyth_lazer_protocol::{
+    message::SolanaMessage,
+    payload::{PayloadData, PayloadPropertyValue},
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing::warn;
@@ -14,13 +18,7 @@ use super::{
 };
 use crate::Result;
 
-/// Bounds each Pyth Lazer `SolanaMessage` to the maximum feed accounts that fit in one legacy tx
-/// (`255 - 6` static accounts = 249, also within Pyth's `u8` feed count).
 pub(super) const MAX_FEEDS_PER_SUBSCRIPTION: usize = 249;
-
-const SOLANA_FORMAT_MAGIC: u32 = 2_182_742_457;
-const PAYLOAD_FORMAT_MAGIC: u32 = 2_479_346_549;
-const PYTH_HEADER_LEN: usize = 4 + 64 + 32 + 2;
 
 pub(super) struct Pyth {
     feeds: HashMap<u32, usize>,
@@ -51,24 +49,32 @@ impl Pyth {
             return Ok(());
         };
         let raw = decode_solana_blob(&solana).ok_or(FrameError::Invalid)?;
-        let (timestamp_us, feed_ids) = parse_solana_message(&raw).ok_or(FrameError::Invalid)?;
-        let Some(timestamp_ns) = timestamp_us.checked_mul(1_000) else {
+        let parsed = SolanaMessage::deserialize_slice(&raw).map_err(|_| FrameError::Invalid)?;
+        let payload =
+            PayloadData::deserialize_slice_le(&parsed.payload).map_err(|_| FrameError::Invalid)?;
+        let Some(timestamp_ns) = payload.timestamp_us.as_micros().checked_mul(1_000) else {
             observations.invalid += 1;
             return Ok(());
         };
 
         let shared = Arc::new(raw);
-        for feed_id in feed_ids {
-            let Some(&index) = self.feeds.get(&feed_id) else {
+        for feed in payload.feeds {
+            let Some(&index) = self.feeds.get(&feed.feed_id.0) else {
                 continue;
             };
-            observations.items.push((
-                index,
-                Observation::Pyth {
-                    timestamp_ns,
-                    message: Arc::clone(&shared),
-                },
-            ));
+            let has_price = feed
+                .properties
+                .iter()
+                .any(|prop| matches!(prop, PayloadPropertyValue::Price(Some(_))));
+            if has_price {
+                observations.items.push((
+                    index,
+                    Observation::Pyth {
+                        timestamp_ns,
+                        message: Arc::clone(&shared),
+                    },
+                ));
+            }
         }
         Ok(())
     }
@@ -226,130 +232,16 @@ struct SolanaBlob<'a> {
 fn decode_solana_blob(blob: &SolanaBlob<'_>) -> Option<Vec<u8>> {
     match blob.encoding.unwrap_or("base64") {
         "base64" => BASE64.decode(blob.data).ok(),
-        "hex" => decode_hex_vec(blob.data),
+        "hex" => {
+            let s = blob
+                .data
+                .strip_prefix("0x")
+                .or_else(|| blob.data.strip_prefix("0X"))
+                .unwrap_or(blob.data);
+            hex::decode(s).ok()
+        }
         _ => None,
     }
-}
-
-fn decode_hex_vec(input: &str) -> Option<Vec<u8>> {
-    let hex = input
-        .strip_prefix("0x")
-        .or_else(|| input.strip_prefix("0X"))
-        .unwrap_or(input);
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Validates a Pyth Lazer `SolanaMessage` and returns `(timestamp_us, feed_ids_with_price)`.
-fn parse_solana_message(raw: &[u8]) -> Option<(u64, Vec<u32>)> {
-    if raw.len() < PYTH_HEADER_LEN {
-        return None;
-    }
-    if u32::from_le_bytes(raw[0..4].try_into().ok()?) != SOLANA_FORMAT_MAGIC {
-        return None;
-    }
-    let payload_len = usize::from(u16::from_le_bytes(raw[100..102].try_into().ok()?));
-    if PYTH_HEADER_LEN + payload_len != raw.len() {
-        return None;
-    }
-    parse_payload(&raw[PYTH_HEADER_LEN..])
-}
-
-fn parse_payload(payload: &[u8]) -> Option<(u64, Vec<u32>)> {
-    let mut cursor = 0usize;
-    let magic = take_u32_le(payload, &mut cursor)?;
-    if magic != PAYLOAD_FORMAT_MAGIC {
-        return None;
-    }
-    let timestamp_us = take_u64_le(payload, &mut cursor)?;
-    let _channel = take_u8(payload, &mut cursor)?;
-    let num_feeds = usize::from(take_u8(payload, &mut cursor)?);
-    let mut feeds = Vec::with_capacity(num_feeds);
-
-    for _ in 0..num_feeds {
-        let feed_id = take_u32_le(payload, &mut cursor)?;
-        let num_props = usize::from(take_u8(payload, &mut cursor)?);
-        let mut has_price = false;
-        for _ in 0..num_props {
-            match take_u8(payload, &mut cursor)? {
-                0 => {
-                    let price = take_i64_le(payload, &mut cursor)?;
-                    if price != 0 {
-                        has_price = true;
-                    }
-                }
-                1 | 2 | 5 | 10 | 11 => {
-                    let _ = take_i64_le(payload, &mut cursor)?;
-                }
-                3 | 4 | 9 => {
-                    let _ = take_u16_le(payload, &mut cursor)?;
-                }
-                6 | 7 | 8 | 12 => {
-                    if take_u8(payload, &mut cursor)? != 0 {
-                        let _ = take_u64_le(payload, &mut cursor)?;
-                    }
-                }
-                13 => {
-                    if take_u8(payload, &mut cursor)? != 0 {
-                        let _ = take_u16_le(payload, &mut cursor)?;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        if has_price {
-            feeds.push(feed_id);
-        }
-    }
-
-    (cursor == payload.len()).then_some((timestamp_us, feeds))
-}
-
-fn take_u8(bytes: &[u8], cursor: &mut usize) -> Option<u8> {
-    let v = *bytes.get(*cursor)?;
-    *cursor += 1;
-    Some(v)
-}
-
-fn take_u16_le(bytes: &[u8], cursor: &mut usize) -> Option<u16> {
-    let slice: [u8; 2] = bytes.get(*cursor..*cursor + 2)?.try_into().ok()?;
-    *cursor += 2;
-    Some(u16::from_le_bytes(slice))
-}
-
-fn take_u32_le(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(*cursor..*cursor + 4)?.try_into().ok()?;
-    *cursor += 4;
-    Some(u32::from_le_bytes(slice))
-}
-
-fn take_u64_le(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
-    let slice: [u8; 8] = bytes.get(*cursor..*cursor + 8)?.try_into().ok()?;
-    *cursor += 8;
-    Some(u64::from_le_bytes(slice))
-}
-
-fn take_i64_le(bytes: &[u8], cursor: &mut usize) -> Option<i64> {
-    let slice: [u8; 8] = bytes.get(*cursor..*cursor + 8)?.try_into().ok()?;
-    *cursor += 8;
-    Some(i64::from_le_bytes(slice))
 }
 
 #[cfg(test)]
@@ -364,7 +256,7 @@ mod tests {
             87e993da9fbc3506b6e41dfa32950820c2e6c620075d3c7934077d115064b06000301010000000d009\
             032fc171b060000014e3a0cff1a06000002bcda8a211b06000003120004f8ff05fc0b7159000000000\
             600070008000900000aa06616362e0600000b804f93312e0600000c014077d115064b0600";
-        let raw = decode_hex_vec(hex_msg).unwrap();
+        let raw = hex::decode(hex_msg).unwrap();
         let b64 = BASE64.encode(&raw);
         let frame = json!({
             "type": "streamUpdated",
@@ -403,7 +295,6 @@ mod tests {
         });
         let ids: Vec<u32> = (1..=125).collect();
         let mut accounts = Vec::new();
-        // Default batch_size (127) keeps all 125 feeds in one Pyth subscription.
         let sub = Subscription::pyth(
             Arc::clone(&upstream),
             "fixed_rate@200ms",
@@ -416,7 +307,6 @@ mod tests {
         assert_eq!(sub.requests.len(), 1);
         assert_eq!(accounts.len(), 125);
 
-        // Smaller batch_size chunks cleanly across subscriptionIds on the same WebSocket.
         let mut chunked_accounts = Vec::new();
         let chunked = Subscription::pyth(
             upstream,
@@ -427,7 +317,7 @@ mod tests {
             &mut chunked_accounts,
         )
         .unwrap();
-        assert_eq!(chunked.requests.len(), 3); // 50 + 50 + 25
+        assert_eq!(chunked.requests.len(), 3);
         assert_eq!(chunked_accounts.len(), 125);
     }
 }

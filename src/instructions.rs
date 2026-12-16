@@ -9,7 +9,6 @@ pub const FEED_DISCRIMINATOR: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
 pub const PYTH_STORAGE_ID: Pubkey = pubkey!("3rdJbqfnagQ4yx9HXJViD4zc4xpiSqmFsKpPuSCQVyQL");
 pub const STORK_CONFIG_ID: Pubkey = pubkey!("2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa");
 
-// Anchor discriminators for global:update_pyth_feeds and global:update_stork_feeds.
 const UPDATE_PYTH_FEEDS: [u8; 8] = [174, 54, 141, 242, 99, 127, 178, 222];
 const UPDATE_STORK_FEEDS: [u8; 8] = [221, 61, 144, 21, 101, 255, 34, 128];
 
@@ -20,11 +19,6 @@ const PYTH_PAYLOAD_LEN_BYTES: usize = 2;
 const PYTH_HEADER_LEN: usize =
     PYTH_MAGIC_LEN + PYTH_SIG_LEN + PYTH_PUBKEY_LEN + PYTH_PAYLOAD_LEN_BYTES;
 
-/// Builds `[Ed25519SigVerify, update_pyth_feeds]` where the precompile instruction references
-/// each `SolanaMessage`'s signature, signer pubkey, and payload bytes inside `update_pyth_feeds`
-/// with zero data duplication.
-///
-/// Targets must be sorted by ascending `feed.address`.
 pub fn build_pyth_instructions(
     payer: Pubkey,
     messages: &[&[u8]],
@@ -98,7 +92,6 @@ pub fn build_pyth_instructions(
     [ed25519_ix, update_ix]
 }
 
-/// Builds `update_stork_feeds` for Stork signed updates sorted by ascending `feed.address`.
 pub fn update_stork_feeds<'a>(
     payer: Pubkey,
     updates: impl ExactSizeIterator<Item = (&'a Feed, &'a StorkSignedPrice)>,
@@ -113,7 +106,6 @@ pub fn update_stork_feeds<'a>(
 
     for (feed, update) in updates {
         accounts.push(AccountMeta::new(feed.address, false));
-        // Match the Borsh field order of `StorkFeedUpdate` in the on-chain program.
         borsh::to_writer(
             &mut data,
             &(

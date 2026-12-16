@@ -111,7 +111,6 @@ pub struct StorkSignedPrice {
 pub enum Observation {
     Pyth {
         timestamp_ns: u64,
-        /// Raw signed Pyth Lazer `SolanaMessage` bytes shared across feeds in the same frame.
         message: Arc<Vec<u8>>,
     },
     Stork(StorkSignedPrice),

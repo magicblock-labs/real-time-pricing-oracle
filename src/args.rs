@@ -37,7 +37,6 @@ pub struct Args {
     )]
     pub channel: Option<String>,
     /// Publish the checked-in Pyth catalog, grouped by its upstream channels.
-    /// Takes precedence over ORACLE_PRICE_FEEDS and ORACLE_CHANNEL if present in env.
     #[arg(long)]
     pub catalog: bool,
     #[arg(long, env = "ORACLE_STORK_WS_URLS", value_delimiter = ',')]
@@ -46,8 +45,7 @@ pub struct Args {
     pub stork_auth_header: Option<String>,
     #[arg(long, env = "ORACLE_STORK_PRICE_FEEDS", value_delimiter = ',')]
     pub stork_price_feeds: Vec<String>,
-    /// Maximum number of feeds in a transaction; reduce if required by the target.
-    // Legacy allows 255 keys, including payer, compute budget, ed25519, oracle, pyth_storage, and sysvar_instructions.
+    /// Maximum number of feeds per transaction.
     #[arg(
         long,
         env = "ORACLE_BATCH_SIZE",

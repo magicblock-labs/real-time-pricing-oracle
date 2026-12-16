@@ -63,7 +63,6 @@ fn parse_signed_price(feed: &StorkPrice<'_>) -> Option<StorkSignedPrice> {
     let signed = feed.stork_signed_price.as_ref()?;
     let timestamp_ns = signed.timestamped_signature.timestamp.or(feed.timestamp)?;
     let quantized_value: i128 = signed.price.or(feed.price)?.parse().ok()?;
-    // Reject values that would fail on-chain i64 quantization conversion.
     i64::try_from(quantized_value / STORK_QUANTIZATION_DIVISOR).ok()?;
 
     let sig = &signed.timestamped_signature.signature;
@@ -88,43 +87,23 @@ fn parse_signed_price(feed: &StorkPrice<'_>) -> Option<StorkSignedPrice> {
 }
 
 fn decode_hex_array<const N: usize>(input: &str) -> Option<[u8; N]> {
-    let hex = strip_hex_prefix(input);
-    if hex.len() != N * 2 {
-        return None;
-    }
+    let s = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+        .unwrap_or(input);
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        *slot = (hi << 4) | lo;
-    }
+    hex::decode_to_slice(s, &mut out).ok()?;
     Some(out)
 }
 
 fn decode_u8_hex(input: &str) -> Option<u8> {
-    if let Some(hex) = input
+    if let Some(s) = input
         .strip_prefix("0x")
         .or_else(|| input.strip_prefix("0X"))
     {
-        u8::from_str_radix(hex, 16).ok()
+        u8::from_str_radix(s, 16).ok()
     } else {
         input.parse::<u8>().ok()
-    }
-}
-
-fn strip_hex_prefix(input: &str) -> &str {
-    input
-        .strip_prefix("0x")
-        .or_else(|| input.strip_prefix("0X"))
-        .unwrap_or(input)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
     }
 }
 

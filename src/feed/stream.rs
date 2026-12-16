@@ -36,7 +36,6 @@ impl Subscription {
         endpoint: &str,
     ) -> Result<()> {
         let url = Url::parse(endpoint)?;
-        // The brackets in an IPv6 URL are not part of the TCP or TLS host.
         let host = url
             .host_str()
             .ok_or("missing WebSocket host")?
@@ -90,8 +89,6 @@ impl Subscription {
                 report = Instant::now();
             }
 
-            // Ratchet reads are not cancellation-safe. On timeout discard the
-            // socket rather than trying to resume a partially consumed frame.
             let message = time::timeout(Duration::from_secs(60), websocket.read(&mut bytes))
                 .await
                 .map_err(|_| "WebSocket read timed out")??;
@@ -108,8 +105,6 @@ impl Subscription {
                 }
                 Message::Binary => bytes.clear(),
                 Message::Close(_) => return Err("WebSocket closed".into()),
-                // Ratchet responds to pings. Leave any partial message intact
-                // when a control frame arrives between its fragments.
                 _ => {}
             }
         }

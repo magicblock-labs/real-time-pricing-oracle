@@ -91,7 +91,6 @@ fn build_tls_connector() -> Result<TlsConnector> {
         return Err("no native TLS root certificates available".into());
     }
     #[allow(deprecated)]
-    // Matches reqwest's ring TLS backend without pulling a second crypto crate.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

@@ -23,14 +23,12 @@ pub(super) enum Outcome {
     InvalidBlockhash,
 }
 
-/// Success is terminal on MBV V2. Resolve ambiguous responses before sending newer prices.
 pub(super) async fn send(rpc: &RpcClient, transaction: &Transaction, count: usize) -> Outcome {
     let signature = transaction.signatures[0];
     let error = match rpc
         .send_transaction_with_config(
             transaction,
             RpcSendTransactionConfig {
-                // MBV V2 waits for execution when preflight is not skipped.
                 skip_preflight: false,
                 max_retries: Some(0),
                 ..Default::default()
@@ -92,7 +90,6 @@ async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outc
             Some(None) => {
                 let validity = rpc.is_blockhash_valid(&hash, commitment).await;
                 if let Ok(false) = validity {
-                    // It may have landed after the last status read.
                     expired = true;
                     continue;
                 }
