@@ -23,15 +23,22 @@ cargo run -- --auth-header "Bearer <your_auth_token>" --ws-urls "ws_url1,ws_url2
 
 ## Consuming price data in a Solana program
 
-The oracle program trusts its configured signer for feed initialization and
-updates. The `Full` verification level is a compatibility field; it does not
-mean that the program verified Pyth or Stork signatures on-chain.
+The oracle program verifies upstream cryptographic signatures on-chain before
+writing prices:
+- **Pyth Lazer** updates (`update_pyth_feeds`) verify Ed25519 signatures via the
+  native `Ed25519` precompile against Pyth's read-only `Storage` account
+  (`3rdJbqfnagQ4yx9HXJViD4zc4xpiSqmFsKpPuSCQVyQL`).
+- **Stork** updates (`update_stork_feeds`) verify secp256k1 EIP-191 signatures
+  against Stork's read-only `stork_config` account
+  (`2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa`).
 
 When reading a price in the ER, require the expected feed PDA and oracle
-program owner. The account uses the Pyth receiver field layout with a different
-discriminator, so check the oracle discriminator before using the receiver
-SDK's unchecked deserializer. Do not assume all deployed feed accounts have
-the same amount of trailing padding.
+program owner. The account keeps the exact Pyth receiver field layout in bytes
+`0..133` under the `PriceUpdateV3` discriminator, so existing consumers using
+`PriceUpdateV2::try_deserialize_unchecked` continue working unchanged. Accounts
+with length `>= 141` bytes (all 144-byte feeds, including legacy 134-byte feeds
+migrated via `resize_price_feed`) additionally store the signed millisecond source
+timestamp (`publish_time_ms: i64`, little-endian) at bytes `133..141`.
 
 ```rust
 use anchor_lang::prelude::*;
@@ -40,6 +47,7 @@ use pyth_solana_receiver_sdk::price_update::PriceUpdateV2;
 const ORACLE_PROGRAM: Pubkey = pubkey!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
 const SOL_USD_FEED: Pubkey = pubkey!("ENYwebBThHzmzwPLAQvCucUTsjyfBSZdD9ViXksS4jPu");
 const PRICE_UPDATE_V3: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
+const PUBLISH_TIME_MS_OFFSET: usize = 133;
 
 #[derive(Accounts)]
 pub struct ReadPrice<'info> {
@@ -56,7 +64,12 @@ pub fn read_price(ctx: Context<ReadPrice>) -> Result<()> {
     );
     let update = PriceUpdateV2::try_deserialize_unchecked(&mut data.as_ref())?;
     let price = update.get_price_no_older_than(&Clock::get()?, 60, &SOL_USD_FEED.to_bytes())?;
-    msg!("SOL/USD: {} * 10^(-{})", price.price, price.exponent);
+    let publish_time_ms = data
+        .get(PUBLISH_TIME_MS_OFFSET..PUBLISH_TIME_MS_OFFSET + 8)
+        .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+        .map(i64::from_le_bytes)
+        .filter(|&ms| ms > 0);
+    msg!("SOL/USD: {} * 10^(-{}) @ {:?}ms", price.price, price.exponent, publish_time_ms);
     Ok(())
 }
 ```
@@ -103,7 +116,7 @@ Set `PROVIDER_ENDPOINT` and, if needed,
 
 ```bash
 cd program/ephemeral-oracle
-anchor test -- --features test-mode
+anchor test --validator legacy -- --features test-mode
 ```
 
 

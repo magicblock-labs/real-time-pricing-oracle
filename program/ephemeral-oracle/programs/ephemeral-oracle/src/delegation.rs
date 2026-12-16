@@ -18,6 +18,7 @@ const DELEGATE_WITH_ANY_VALIDATOR: u64 = 19;
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String)]
 pub struct DelegatePriceFeed<'info> {
+    #[account(mut)]
     pub payer: Signer<'info>,
     /// CHECK: delegated PDA
     #[account(
@@ -63,6 +64,7 @@ pub struct DelegatePriceFeed<'info> {
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String)]
 pub struct UndelegatePriceFeed<'info> {
+    #[account(mut)]
     pub payer: Signer<'info>,
     /// CHECK: undelegated PDA
     #[account(

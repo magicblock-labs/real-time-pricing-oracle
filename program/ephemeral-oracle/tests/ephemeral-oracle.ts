@@ -1,258 +1,611 @@
 import * as anchor from "@coral-xyz/anchor";
-import {Program, web3} from "@coral-xyz/anchor";
+import { Program, web3 } from "@coral-xyz/anchor";
+import { ed25519 } from "@noble/curves/ed25519";
+import { secp256k1 } from "@noble/curves/secp256k1";
+import { keccak_256 } from "@noble/hashes/sha3";
 import { strict as assert } from "assert";
 import { EphemeralOracle } from "../target/types/ephemeral_oracle";
 
-describe("ephemeral-oracle", () => {
-  // Configure the client to use the local cluster.
-  anchor.setProvider(anchor.AnchorProvider.env());
+const PYTH_STORAGE = new web3.PublicKey("3rdJbqfnagQ4yx9HXJViD4zc4xpiSqmFsKpPuSCQVyQL");
+const STORK_CONFIG = new web3.PublicKey("2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa");
+const ED25519_PROGRAM = new web3.PublicKey("Ed25519SigVerify111111111111111111111111111");
+const PRICE_UPDATE_V3_DISC = Buffer.from([234, 161, 14, 36, 172, 239, 15, 232]);
+const PUBLISH_TIME_MS_OFFSET = 133;
+const EXTENDED_LEN = 141;
 
+const SOLANA_FORMAT_MAGIC = 2_182_742_457;
+const PAYLOAD_FORMAT_MAGIC = 2_479_346_549;
+
+// Must match tests/fixtures/pyth_storage.json and tests/fixtures/stork_config.json.
+const PYTH_ACTIVE_PRIV = new Uint8Array(32).fill(1);
+const PYTH_EXPIRED_PRIV = new Uint8Array(32).fill(2);
+const PYTH_UNTRUSTED_PRIV = new Uint8Array(32).fill(9);
+const STORK_PRIV = new Uint8Array(32).fill(3);
+const STORK_EVM_PUBKEY = keccak_256(secp256k1.getPublicKey(STORK_PRIV, false).slice(1)).slice(12);
+
+function encodePythPayload(
+  timestampUs: bigint,
+  channelId: number,
+  feeds: { feedId: number; price: bigint }[]
+): Buffer {
+  const parts: Buffer[] = [];
+  const header = Buffer.alloc(14);
+  header.writeUInt32LE(PAYLOAD_FORMAT_MAGIC, 0);
+  header.writeBigUInt64LE(timestampUs, 4);
+  header.writeUInt8(channelId, 12);
+  header.writeUInt8(feeds.length, 13);
+  parts.push(header);
+  for (const feed of feeds) {
+    const row = Buffer.alloc(14);
+    row.writeUInt32LE(feed.feedId, 0);
+    row.writeUInt8(1, 4); // 1 property (Price)
+    row.writeUInt8(0, 5); // PriceFeedProperty::Price
+    row.writeBigInt64LE(feed.price, 6);
+    parts.push(row);
+  }
+  return Buffer.concat(parts);
+}
+
+function signPythMessage(payload: Buffer, privKey: Uint8Array): Buffer {
+  const pubkey = ed25519.getPublicKey(privKey);
+  const sig = ed25519.sign(payload, privKey);
+  const out = Buffer.alloc(102 + payload.length);
+  out.writeUInt32LE(SOLANA_FORMAT_MAGIC, 0);
+  Buffer.from(sig).copy(out, 4);
+  Buffer.from(pubkey).copy(out, 68);
+  out.writeUInt16LE(payload.length, 100);
+  payload.copy(out, 102);
+  return out;
+}
+
+/** Builds a zero-copy Ed25519 precompile ix pointing into `updatePythFeeds` at `targetIxIndex`. */
+function buildEd25519Ix(messages: Buffer[], targetIxIndex: number): web3.TransactionInstruction {
+  const data = Buffer.alloc(2 + messages.length * 14);
+  data.writeUInt8(messages.length, 0);
+  data.writeUInt8(0, 1);
+  // Anchor discriminator (8) + Vec<Vec<u8>> length prefix (4) = 12
+  let cursor = 12;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    const msgStart = cursor + 4; // skip Vec<u8> length prefix
+    const payloadLen = msg.readUInt16LE(100);
+    const base = 2 + i * 14;
+    data.writeUInt16LE(msgStart + 4, base); // signature_offset
+    data.writeUInt16LE(targetIxIndex, base + 2);
+    data.writeUInt16LE(msgStart + 68, base + 4); // public_key_offset
+    data.writeUInt16LE(targetIxIndex, base + 6);
+    data.writeUInt16LE(msgStart + 102, base + 8); // message_data_offset
+    data.writeUInt16LE(payloadLen, base + 10);
+    data.writeUInt16LE(targetIxIndex, base + 12);
+    cursor = msgStart + msg.length;
+  }
+  return new web3.TransactionInstruction({
+    programId: ED25519_PROGRAM,
+    keys: [],
+    data,
+  });
+}
+
+function signStorkUpdate(
+  symbol: string,
+  bump: number,
+  timestampNs: bigint,
+  quantizedValue: bigint,
+  privKey: Uint8Array = STORK_PRIV
+) {
+  const evmPub = keccak_256(secp256k1.getPublicKey(privKey, false).slice(1)).slice(12);
+  const encodedAssetId = keccak_256(Buffer.from(symbol, "utf8"));
+  const merkleRoot = Buffer.alloc(32, 0xaa);
+  const algHash = Buffer.alloc(32, 0xbb);
+
+  const preimage = Buffer.alloc(180);
+  Buffer.from(evmPub).copy(preimage, 0);
+  Buffer.from(encodedAssetId).copy(preimage, 20);
+  preimage.writeBigUInt64BE(timestampNs, 76);
+
+  // Sign-extended 32-byte big-endian int256
+  let v128 = quantizedValue;
+  if (v128 < 0n) {
+    preimage.fill(0xff, 84, 100);
+    v128 = (1n << 128n) + v128;
+  }
+  const hi = v128 >> 64n;
+  const lo = v128 & ((1n << 64n) - 1n);
+  preimage.writeBigUInt64BE(hi, 100);
+  preimage.writeBigUInt64BE(lo, 108);
+  merkleRoot.copy(preimage, 116);
+  algHash.copy(preimage, 148);
+
+  const msgHash = keccak_256(preimage);
+  const eip191 = Buffer.concat([Buffer.from("\x19Ethereum Signed Message:\n32", "utf8"), Buffer.from(msgHash)]);
+  const digest = keccak_256(eip191);
+  const sig = secp256k1.sign(digest, privKey, { prehash: false });
+  const compact = sig.toCompactRawBytes();
+  return {
+    symbol,
+    bump,
+    timestampNs: new anchor.BN(timestampNs.toString()),
+    quantizedValue: new anchor.BN(quantizedValue.toString()),
+    publisherMerkleRoot: Array.from(merkleRoot),
+    valueComputeAlgHash: Array.from(algHash),
+    r: Array.from(compact.slice(0, 32)),
+    s: Array.from(compact.slice(32, 64)),
+    v: 27 + sig.recovery,
+  };
+}
+
+describe("ephemeral-oracle", () => {
+  anchor.setProvider(anchor.AnchorProvider.env());
   const provider = anchor.getProvider() as anchor.AnchorProvider;
   const program = anchor.workspace.EphemeralOracle as Program<EphemeralOracle>;
 
-  const exampleFeedAddress = web3.PublicKey.findProgramAddressSync([Buffer.from("price_feed"), Buffer.from("stork-oracle"), Buffer.from("SOLUSD")], program.programId)[0];
-  // 6 == SOLUSD, from https://pyth.dourolabs.app/history/v1/symbols
-  // 1 == BTCUSD
-  // 2 == ETHUSD
-  // 7 == USDCUSD
-  const exampleFeedAddress2 = web3.PublicKey.findProgramAddressSync([Buffer.from("price_feed"), Buffer.from("pyth-lazer"), Buffer.from("6")], program.programId)[0];
-
-  const providerEphemeralRollup = new anchor.AnchorProvider(
-      new anchor.web3.Connection(
-          process.env.PROVIDER_ENDPOINT || provider.connection.rpcEndpoint,
-          {
-            wsEndpoint: process.env.WS_ENDPOINT,
-          }
-      ),
-      anchor.Wallet.local()
+  const [storkSolFeed, storkSolBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("price_feed"), Buffer.from("stork-oracle"), Buffer.from("SOLUSD")],
+    program.programId
   );
-  const ephemeralProgram = new Program(program.idl, providerEphemeralRollup);
+  // Preloaded 134-byte legacy feed fixture matching mainnet/devnet ENYweb...jPu.
+  const [pythSolFeed, pythSolBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("price_feed"), Buffer.from("pyth-lazer"), Buffer.from("6")],
+    program.programId
+  );
+  const [pythBtcFeed, pythBtcBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("price_feed"), Buffer.from("pyth-lazer"), Buffer.from("1")],
+    program.programId
+  );
+  // Preloaded 134-byte legacy feed kept un-resized on L1 to test in-place ER auto-expansion.
+  const [pythEthFeed, pythEthBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("price_feed"), Buffer.from("pyth-lazer"), Buffer.from("2")],
+    program.programId
+  );
 
-  it("Initialize price feed!", async () => {
-    const tx = await program.methods.initializePriceFeed("stork-oracle", "SOLUSD", Array.from(exampleFeedAddress.toBytes()), 18).accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc({skipPreflight: true});
-    console.log("Initialize price feed signature", tx);
-  });
+  async function sendAndConfirmExpectError(
+    tx: web3.Transaction,
+    expectedErrorName: string
+  ) {
+    const block = await provider.connection.getLatestBlockhash("confirmed");
+    tx.feePayer = provider.publicKey;
+    tx.recentBlockhash = block.blockhash;
+    const signed = await provider.wallet.signTransaction(tx);
+    const sig = await provider.connection.sendRawTransaction(signed.serialize(), {
+      skipPreflight: true,
+    });
+    const { value } = await provider.connection.confirmTransaction(
+      { ...block, signature: sig },
+      "confirmed"
+    );
+    const idlErr = program.idl.errors?.find(({ name }) => name === expectedErrorName);
+    assert.ok(idlErr, `missing IDL error ${expectedErrorName}`);
+    assert.ok(value.err, `expected failure ${expectedErrorName}, got success`);
+    const errJson = JSON.stringify(value.err);
+    assert.ok(
+      errJson.includes(`"Custom":${idlErr.code}`),
+      `expected custom error ${expectedErrorName} (${idlErr.code}), got ${errJson}`
+    );
+  }
 
-  it("Initialize price feed 2!", async () => {
-    const tx = await program.methods.initializePriceFeed("pyth-lazer", "6", Array.from(exampleFeedAddress2.toBytes()), 8).accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc();
-    console.log("Initialize price feed signature", tx);
-  });
+  async function sendPythBatch(
+    messages: Buffer[],
+    feeds: { pubkey: web3.PublicKey; feedId: number; bump: number }[]
+  ) {
+    const sorted = [...feeds].sort((a, b) => Buffer.compare(a.pubkey.toBuffer(), b.pubkey.toBuffer()));
+    const edIx = buildEd25519Ix(messages, 1);
+    const updateIx = await program.methods
+      .updatePythFeeds(
+        messages,
+        sorted.map(({ feedId, bump }) => ({ feedId, bump })),
+        0
+      )
+      .accounts({
+        payer: provider.publicKey,
+        pythStorage: PYTH_STORAGE,
+        instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+      })
+      .remainingAccounts(sorted.map(({ pubkey }) => ({ pubkey, isSigner: false, isWritable: true })))
+      .instruction();
 
-  it("Update price feed!", async () => {
-    const updateData = {
-      symbol: "SOLUSD",
-      id: Array(32).fill(0),
-      temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
-        quantizedValue: new anchor.BN(1000000)
-      },
-      publisherMerkleRoot: Array(32).fill(0),
-      valueComputeAlgHash: Array(32).fill(0),
-      r: Array(32).fill(0),
-      s: Array(32).fill(0),
-      v: 0,
-    };
-    const tx = await program.methods.updatePriceFeed("stork-oracle", updateData).accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc();
-    console.log("Update price feed signature", tx);
-  });
+    const tx = new web3.Transaction().add(edIx, updateIx);
+    return provider.sendAndConfirm(tx, [], { commitment: "confirmed" });
+  }
 
-  it("Get SOL/USD price from Stork!", async () => {
-    const tx = await program.methods.sample().accounts({
-      priceUpdate: exampleFeedAddress,
-    }).rpc();
-    console.log("Use price transaction   signature", tx);
-  });
-
-  /** Proves that a batch updates both feeds or leaves both untouched on failure. */
-  it("Updates both price feeds atomically", async () => {
-    const { connection, publicKey, wallet } = provider;
-    const timestampNs = new anchor.BN(Date.now()).muln(1_000_000);
-    type FeedUpdate = anchor.IdlTypes<EphemeralOracle>["feedUpdate"];
-    const feeds: (FeedUpdate & { pubkey: web3.PublicKey })[] = [
-      { pubkey: exampleFeedAddress, provider: { stork: {} }, symbol: "SOLUSD", timestampNs, price: new anchor.BN(2_000_000) },
-      { pubkey: exampleFeedAddress2, provider: { pyth: {} }, symbol: "6", timestampNs, price: new anchor.BN(3_000_000) },
-    ];
-    feeds.sort((left, right) => Buffer.compare(left.pubkey.toBuffer(), right.pubkey.toBuffer()));
-    const addresses = feeds.map(({ pubkey }) => pubkey);
-    const accounts = addresses.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true }));
-    const updates = feeds.map(({ pubkey, ...update }) => update);
-
-    await program.methods.updatePriceFeeds(updates)
-      .accounts({ payer: publicKey })
-      .remainingAccounts(accounts)
+  it("initializes 144-byte Pyth BTC and Stork SOL feeds", async () => {
+    await program.methods
+      .initializePriceFeed("stork-oracle", "SOLUSD", Array.from(storkSolFeed.toBytes()), 12)
+      .accounts({ payer: provider.publicKey })
       .rpc({ commitment: "confirmed" });
 
-    const before = await connection.getMultipleAccountsInfo(addresses, "confirmed");
-    const feedData = before.map((account, index) => {
-      assert.ok(account);
-      const feed = program.coder.accounts.decode("priceUpdateV3", account.data);
-      assert.equal(feed.priceMessage.price.toString(), updates[index].price.toString());
-      return account.data;
-    });
+    await program.methods
+      .initializePriceFeed("pyth-lazer", "1", Array.from(pythBtcFeed.toBytes()), 8)
+      .accounts({ payer: provider.publicKey })
+      .rpc({ commitment: "confirmed" });
 
-    const [first, second] = updates;
-    // Keep the account order and timestamp valid so the first row writes before the second fails.
-    const invalid = [{ ...first, price: first.price.addn(1) }, { ...second, symbol: "wrong-symbol" }];
-    const transaction = await program.methods.updatePriceFeeds(invalid)
-      .accounts({ payer: publicKey })
-      .remainingAccounts(accounts)
+    const btcAccount = await provider.connection.getAccountInfo(pythBtcFeed, "confirmed");
+    assert.ok(btcAccount);
+    assert.equal(btcAccount.data.length, 144);
+    assert.deepEqual(btcAccount.data.subarray(0, 8), PRICE_UPDATE_V3_DISC);
+  });
+
+  it("updates a legacy 134-byte feed without breaking PriceUpdateV2 / IDL readers, then resizes it to 144 bytes for ms timestamps", async () => {
+    const beforeResize = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(beforeResize);
+    assert.equal(beforeResize.data.length, 134);
+    assert.equal(beforeResize.data[133], 0x55);
+
+    // 1. Verified Pyth batch updates both the 134B legacy SOL feed and 144B BTC feed atomically.
+    const nowMs = BigInt(Date.now());
+    const t0Us = nowMs * 1_000n;
+    const msg0 = signPythMessage(
+      encodePythPayload(t0Us, 2, [
+        { feedId: 6, price: 18_500_000_000n },
+        { feedId: 1, price: 9_600_000_000_000n },
+      ]),
+      PYTH_ACTIVE_PRIV
+    );
+    await sendPythBatch(
+      [msg0],
+      [
+        { pubkey: pythSolFeed, feedId: 6, bump: pythSolBump },
+        { pubkey: pythBtcFeed, feedId: 1, bump: pythBtcBump },
+      ]
+    );
+
+    const solAfterLegacyWrite = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solAfterLegacyWrite);
+    assert.equal(solAfterLegacyWrite.data.length, 134);
+    const decodedSolLegacy = program.coder.accounts.decode("priceUpdateV3", solAfterLegacyWrite.data);
+    assert.equal(decodedSolLegacy.priceMessage.price.toString(), "18500000000");
+    assert.equal(decodedSolLegacy.priceMessage.publishTime.toString(), (nowMs / 1000n).toString());
+
+    const btcAfterWrite = await provider.connection.getAccountInfo(pythBtcFeed, "confirmed");
+    assert.ok(btcAfterWrite);
+    assert.equal(btcAfterWrite.data.length, 144);
+    assert.equal(btcAfterWrite.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), nowMs);
+
+    // Consumer `sample()` (`PriceUpdateV2::try_deserialize_unchecked`) works on 134B feed.
+    await program.methods.sample().accounts({ priceUpdate: pythSolFeed }).rpc({ commitment: "confirmed" });
+
+    // 2. Resize 134B SOL feed in-place to 144B; PDA, price, and PriceUpdateV2 layout are preserved.
+    await program.methods
+      .resizePriceFeed("pyth-lazer", "6")
+      .accounts({ payer: provider.publicKey })
+      .rpc({ commitment: "confirmed" });
+
+    const solAfterResize = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solAfterResize);
+    assert.equal(solAfterResize.data.length, 144);
+    assert.equal(solAfterResize.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), 0n);
+    const decodedAfterResize = program.coder.accounts.decode("priceUpdateV3", solAfterResize.data);
+    assert.equal(decodedAfterResize.priceMessage.price.toString(), "18500000000");
+
+    // 3. Sub-second updates within the SAME whole second advance `publish_time_ms` and reject older replays.
+    const sameSecondBaseMs = (nowMs / 1000n) * 1000n + 200n;
+    const msgSub1 = signPythMessage(
+      encodePythPayload(sameSecondBaseMs * 1_000n, 2, [{ feedId: 6, price: 18_510_000_000n }]),
+      PYTH_ACTIVE_PRIV
+    );
+    await sendPythBatch([msgSub1], [{ pubkey: pythSolFeed, feedId: 6, bump: pythSolBump }]);
+
+    let solInfo = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solInfo);
+    assert.equal(solInfo.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), sameSecondBaseMs);
+    assert.equal(
+      program.coder.accounts.decode("priceUpdateV3", solInfo.data).priceMessage.price.toString(),
+      "18510000000"
+    );
+
+    // +50ms later in the same second MUST update.
+    const msgSub2 = signPythMessage(
+      encodePythPayload((sameSecondBaseMs + 50n) * 1_000n, 2, [{ feedId: 6, price: 18_525_000_000n }]),
+      PYTH_ACTIVE_PRIV
+    );
+    await sendPythBatch([msgSub2], [{ pubkey: pythSolFeed, feedId: 6, bump: pythSolBump }]);
+
+    solInfo = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solInfo);
+    assert.equal(solInfo.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), sameSecondBaseMs + 50n);
+    assert.equal(
+      program.coder.accounts.decode("priceUpdateV3", solInfo.data).priceMessage.price.toString(),
+      "18525000000"
+    );
+
+    // Older (+25ms < +50ms) and exact replay (+50ms == +50ms) MUST NOT overwrite.
+    const msgStale = signPythMessage(
+      encodePythPayload((sameSecondBaseMs + 25n) * 1_000n, 2, [{ feedId: 6, price: 10_000_000_000n }]),
+      PYTH_ACTIVE_PRIV
+    );
+    await sendPythBatch([msgStale], [{ pubkey: pythSolFeed, feedId: 6, bump: pythSolBump }]);
+
+    solInfo = await provider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solInfo);
+    assert.equal(solInfo.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), sameSecondBaseMs + 50n);
+    assert.equal(
+      program.coder.accounts.decode("priceUpdateV3", solInfo.data).priceMessage.price.toString(),
+      "18525000000"
+    );
+
+    // Existing PriceUpdateV2 consumer (`sample`) STILL works on the 144B feed with ms trailer.
+    await program.methods.sample().accounts({ priceUpdate: pythSolFeed }).rpc({ commitment: "confirmed" });
+  });
+
+  it("verifies Stork secp256k1 signatures on-chain and writes quantized price + ms timestamp", async () => {
+    const tsMs = BigInt(Date.now());
+    const tsNs = tsMs * 1_000_000n + 123_456n;
+    const quantized18 = 185_250_000_000_000_000_000n; // $185.25 * 10^18 -> stored as 185_250_000_000_000
+    const update = signStorkUpdate("SOLUSD", storkSolBump, tsNs, quantized18);
+
+    await program.methods
+      .updateStorkFeeds([update])
+      .accounts({
+        payer: provider.publicKey,
+        storkConfig: STORK_CONFIG,
+      })
+      .remainingAccounts([{ pubkey: storkSolFeed, isSigner: false, isWritable: true }])
+      .rpc({ commitment: "confirmed" });
+
+    const info = await provider.connection.getAccountInfo(storkSolFeed, "confirmed");
+    assert.ok(info);
+    assert.equal(info.data.length, 144);
+    assert.equal(info.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), tsMs);
+    const decoded = program.coder.accounts.decode("priceUpdateV3", info.data);
+    assert.equal(decoded.priceMessage.price.toString(), "185250000000000");
+
+    await program.methods.sample().accounts({ priceUpdate: storkSolFeed }).rpc({ commitment: "confirmed" });
+  });
+
+  it("rejects untrusted Pyth signers, expired signers, tampered payloads, bad Stork signatures, future timestamps, and rolls back invalid batches atomically", async () => {
+    const nowUs = BigInt(Date.now()) * 1_000n;
+    const solBefore = (await provider.connection.getAccountInfo(pythSolFeed, "confirmed"))!.data;
+    const btcBefore = (await provider.connection.getAccountInfo(pythBtcFeed, "confirmed"))!.data;
+
+    // 1. Untrusted Pyth signer
+    const untrustedMsg = signPythMessage(
+      encodePythPayload(nowUs + 500_000n, 2, [{ feedId: 6, price: 99_999n }]),
+      PYTH_UNTRUSTED_PRIV
+    );
+    const txUntrusted = new web3.Transaction().add(
+      buildEd25519Ix([untrustedMsg], 1),
+      await program.methods
+        .updatePythFeeds([untrustedMsg], [{ feedId: 6, bump: pythSolBump }], 0)
+        .accounts({
+          payer: provider.publicKey,
+          pythStorage: PYTH_STORAGE,
+          instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .remainingAccounts([{ pubkey: pythSolFeed, isSigner: false, isWritable: true }])
+        .instruction()
+    );
+    await sendAndConfirmExpectError(txUntrusted, "untrustedSigner");
+
+    // 2. Expired Pyth signer
+    const expiredMsg = signPythMessage(
+      encodePythPayload(nowUs + 500_000n, 2, [{ feedId: 6, price: 99_999n }]),
+      PYTH_EXPIRED_PRIV
+    );
+    const txExpired = new web3.Transaction().add(
+      buildEd25519Ix([expiredMsg], 1),
+      await program.methods
+        .updatePythFeeds([expiredMsg], [{ feedId: 6, bump: pythSolBump }], 0)
+        .accounts({
+          payer: provider.publicKey,
+          pythStorage: PYTH_STORAGE,
+          instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .remainingAccounts([{ pubkey: pythSolFeed, isSigner: false, isWritable: true }])
+        .instruction()
+    );
+    await sendAndConfirmExpectError(txExpired, "untrustedSigner");
+
+    // 3. Future timestamp beyond +60s drift guard
+    const futureMsg = signPythMessage(
+      encodePythPayload((BigInt(Date.now()) + 120_000n) * 1_000n, 2, [{ feedId: 6, price: 99_999n }]),
+      PYTH_ACTIVE_PRIV
+    );
+    const txFuture = new web3.Transaction().add(
+      buildEd25519Ix([futureMsg], 1),
+      await program.methods
+        .updatePythFeeds([futureMsg], [{ feedId: 6, bump: pythSolBump }], 0)
+        .accounts({
+          payer: provider.publicKey,
+          pythStorage: PYTH_STORAGE,
+          instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .remainingAccounts([{ pubkey: pythSolFeed, isSigner: false, isWritable: true }])
+        .instruction()
+    );
+    await sendAndConfirmExpectError(txFuture, "timestampInFuture");
+
+    // 4. Atomic batch rollback: valid first row + invalid bump on second row leaves BOTH feeds untouched
+    const sorted = [
+      { pubkey: pythSolFeed, feedId: 6, bump: pythSolBump },
+      { pubkey: pythBtcFeed, feedId: 1, bump: pythBtcBump },
+    ].sort((a, b) => Buffer.compare(a.pubkey.toBuffer(), b.pubkey.toBuffer()));
+    const validBatchMsg = signPythMessage(
+      encodePythPayload(nowUs + 900_000n, 2, [
+        { feedId: 6, price: 19_000_000_000n },
+        { feedId: 1, price: 9_700_000_000_000n },
+      ]),
+      PYTH_ACTIVE_PRIV
+    );
+    const txRollback = new web3.Transaction().add(
+      buildEd25519Ix([validBatchMsg], 1),
+      await program.methods
+        .updatePythFeeds(
+          [validBatchMsg],
+          [
+            { feedId: sorted[0].feedId, bump: sorted[0].bump },
+            { feedId: sorted[1].feedId, bump: (sorted[1].bump + 1) & 0xff },
+          ],
+          0
+        )
+        .accounts({
+          payer: provider.publicKey,
+          pythStorage: PYTH_STORAGE,
+          instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        })
+        .remainingAccounts(sorted.map(({ pubkey }) => ({ pubkey, isSigner: false, isWritable: true })))
+        .instruction()
+    );
+    await sendAndConfirmExpectError(txRollback, "invalidBatch");
+
+    assert.deepEqual((await provider.connection.getAccountInfo(pythSolFeed, "confirmed"))!.data, solBefore);
+    assert.deepEqual((await provider.connection.getAccountInfo(pythBtcFeed, "confirmed"))!.data, btcBefore);
+
+    // 5. Stork signature forged by wrong EVM key must fail
+    const badStork = signStorkUpdate(
+      "SOLUSD",
+      storkSolBump,
+      BigInt(Date.now()) * 1_000_000n + 500_000_000n,
+      999_000_000_000_000_000_000n,
+      new Uint8Array(32).fill(7)
+    );
+    const txBadStork = await program.methods
+      .updateStorkFeeds([badStork])
+      .accounts({ payer: provider.publicKey, storkConfig: STORK_CONFIG })
+      .remainingAccounts([{ pubkey: storkSolFeed, isSigner: false, isWritable: true }])
       .transaction();
-    const block = await connection.getLatestBlockhash("confirmed");
-    transaction.feePayer = publicKey;
-    transaction.recentBlockhash = block.blockhash;
-    const signed = await wallet.signTransaction(transaction);
-    const signature = await connection.sendRawTransaction(signed.serialize(), { skipPreflight: true });
-    const { value } = await connection.confirmTransaction({ ...block, signature }, "confirmed");
-    const invalidBatch = program.idl.errors?.find(({ name }) => name === "invalidBatch");
-    assert.ok(invalidBatch);
-    assert.deepEqual(value.err, { InstructionError: [0, { Custom: invalidBatch.code }] });
-
-    const after = await connection.getMultipleAccountsInfo(addresses, "confirmed");
-    assert.deepEqual(after.map((account) => account?.data), feedData);
+    await sendAndConfirmExpectError(txBadStork, "invalidSignature");
   });
 
-  it("Delegate price feed 1!", async () => {
-    const tx = await program.methods.delegatePriceFeed("stork-oracle", "SOLUSD").accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc();
-    console.log("Delegate price feed signature", tx);
+  it("delegates price feeds on base layer", async () => {
+    await program.methods
+      .delegatePriceFeed("stork-oracle", "SOLUSD")
+      .accounts({ payer: provider.publicKey })
+      .rpc({ commitment: "confirmed" });
+
+    await program.methods
+      .delegatePriceFeed("pyth-lazer", "6")
+      .accounts({ payer: provider.publicKey })
+      .rpc({ commitment: "confirmed" });
+
+    // Delegate the legacy 134-byte ETH feed WITHOUT resizing on L1, mirroring live confined feeds.
+    await program.methods
+      .delegatePriceFeed("pyth-lazer", "2")
+      .accounts({ payer: provider.publicKey })
+      .rpc({ commitment: "confirmed" });
   });
 
-  it("Delegate price feed 2!", async () => {
-    const tx = await program.methods.delegatePriceFeed("pyth-lazer", "6").accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc();
-    console.log("Delegate price feed signature", tx);
-  });
-
-  it.skip("Undelegate price feed!", async () => {
-    const tx = await ephemeralProgram.methods.undelegatePriceFeed("pyth-lazer", "2").accounts({
-      payer: anchor.getProvider().publicKey,
-      priceFeed: exampleFeedAddress2,
-    }).rpc();
-    console.log("Delegate price feed signature", tx);
-  });
-
-  it.skip("Close price feed!", async () => {
-    const tx = await program.methods.closePriceFeed("pyth-lazer", "2").accounts({
-      payer: anchor.getProvider().publicKey,
-    }).rpc({skipPreflight: true});
-    console.log("Close price feed signature", tx);
-  });
-
-  it.skip("Update price feed delegated!", async () => {
-    const updateData = {
-      symbol: "SOLUSD",
-      id: Array.from(exampleFeedAddress.toBytes()),
-      temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
-        quantizedValue: new anchor.BN(1000000)
-      },
-      publisherMerkleRoot: Array(32).fill(0),
-      valueComputeAlgHash: Array(32).fill(0),
-      r: Array(32).fill(0),
-      s: Array(32).fill(0),
-      v: 0,
-    };
-    const tx = await ephemeralProgram.methods.updatePriceFeed("stork-oracle", updateData).accounts({
-      payer: anchor.getProvider().publicKey,
-      priceFeed: exampleFeedAddress,
-    }).rpc();
-    console.log("Update price feed signature", tx);
-  });
-
-  it.skip("Update price feed delegated 2!", async () => {
-    const updateData = {
-      symbol: "6",
-      id: Array.from(exampleFeedAddress2.toBytes()),
-      temporalNumericValue: {
-        timestampNs: new anchor.BN(Date.now()).muln(1_000_000),
-        quantizedValue: new anchor.BN(1000000)
-      },
-      publisherMerkleRoot: Array(32).fill(0),
-      valueComputeAlgHash: Array(32).fill(0),
-      r: Array(32).fill(0),
-      s: Array(32).fill(0),
-      v: 4
-    };
-    const tx = await ephemeralProgram.methods.updatePriceFeed("pyth-lazer", updateData).accounts({
-      payer: anchor.getProvider().publicKey,
-      priceFeed: exampleFeedAddress2,
-    }).rpc();
-    console.log("Update price feed signature", tx);
-  });
-
-  it("Get SOL/USD price Pyth!", async function () {
+  it("reads and updates 144B and legacy 134B confined feeds (Pyth + Stork verified) on ER when PROVIDER_ENDPOINT is set", async function () {
     if (!process.env.PROVIDER_ENDPOINT) this.skip();
-    console.log("price feed id", exampleFeedAddress2.toBase58());
-    const tx = await ephemeralProgram.methods.sample().accounts({
-      priceUpdate: exampleFeedAddress2,
-    }).rpc();
-    providerEphemeralRollup.connection.getAccountInfo(exampleFeedAddress2).then((data) => {
-      const decodedData = program.account.priceUpdateV3.coder.accounts.decode("priceUpdateV3", Buffer.from(data.data));
-      console.log("Price", decodedData.priceMessage.price.toString() / 10 ** decodedData.priceMessage.exponent);
+    const erProvider = new anchor.AnchorProvider(
+      new anchor.web3.Connection(process.env.PROVIDER_ENDPOINT, {
+        wsEndpoint: process.env.WS_ENDPOINT,
+      }),
+      anchor.Wallet.local()
+    );
+    const erProgram = new Program(program.idl, erProvider);
+
+    // 1. Verified Pyth Ed25519 batch on ER updating both a resized 144B feed (SOL) and an
+    //    un-resized 134B confined legacy feed (ETH) in the same atomic transaction.
+    const ethBefore = await erProvider.connection.getAccountInfo(pythEthFeed, "confirmed");
+    assert.ok(ethBefore);
+    assert.equal(ethBefore.data.length, 134);
+
+    const baseSec = BigInt(Math.floor(Date.now() / 1000));
+    const t1Ms = baseSec * 1_000n + 200n;
+    const msg1 = signPythMessage(
+      encodePythPayload(t1Ms * 1_000n, 2, [
+        { feedId: 6, price: 18_750_000_000n },
+        { feedId: 2, price: 320_000_000_000n },
+      ]),
+      PYTH_ACTIVE_PRIV
+    );
+    const sorted = [
+      { pubkey: pythSolFeed, feedId: 6, bump: pythSolBump },
+      { pubkey: pythEthFeed, feedId: 2, bump: pythEthBump },
+    ].sort((a, b) => Buffer.compare(a.pubkey.toBuffer(), b.pubkey.toBuffer()));
+    const edIx1 = buildEd25519Ix([msg1], 1);
+    const updateIx1 = await erProgram.methods
+      .updatePythFeeds(
+        [msg1],
+        sorted.map(({ feedId, bump }) => ({ feedId, bump })),
+        0
+      )
+      .accounts({
+        payer: erProvider.publicKey,
+        pythStorage: PYTH_STORAGE,
+        instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+      })
+      .remainingAccounts(sorted.map(({ pubkey }) => ({ pubkey, isSigner: false, isWritable: true })))
+      .instruction();
+
+    await erProvider.sendAndConfirm(new web3.Transaction().add(edIx1, updateIx1), [], {
+      skipPreflight: true,
+      commitment: "confirmed",
     });
-    console.log("Your transaction signature", tx);
-  });
 
-  it.skip("Initialize all the price feeds!", async () => {
-    // Fetch symbols from Pyth Lazer API
-    const response = await fetch("https://pyth.dourolabs.app/history/v1/symbols");
-    const symbols = await response.json();
+    const info = await erProvider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(info && info.data.length === 144);
+    assert.equal(info.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), t1Ms);
+    const decoded = erProgram.coder.accounts.decode("priceUpdateV3", info.data);
+    assert.equal(decoded.priceMessage.price.toString(), "18750000000");
 
-    // @ts-ignore
-    console.log(`Found ${symbols.length} symbols from Pyth Lazer API`);
+    const ethAfter = await erProvider.connection.getAccountInfo(pythEthFeed, "confirmed");
+    assert.ok(ethAfter && ethAfter.data.length === 134);
+    const decodedEth = erProgram.coder.accounts.decode("priceUpdateV3", ethAfter.data);
+    assert.equal(decodedEth.priceMessage.price.toString(), "320000000000");
 
-    // Initialize each price feed
-    // @ts-ignore
-    for (const symbol of symbols.filter((symbol) => [3418, 3441].includes(symbol.pyth_lazer_id))) {
-      const pythLazerId = symbol.pyth_lazer_id.toString();
-      const pythName = symbol.name.toString();
+    // 2. Same-second sub-second Pyth update (+250ms within same whole second) advances SOL ms timestamp.
+    const t2Ms = baseSec * 1_000n + 450n;
+    const msg2 = signPythMessage(
+      encodePythPayload(t2Ms * 1_000n, 2, [{ feedId: 6, price: 18_810_000_000n }]),
+      PYTH_ACTIVE_PRIV
+    );
+    const edIx2 = buildEd25519Ix([msg2], 1);
+    const updateIx2 = await erProgram.methods
+      .updatePythFeeds([msg2], [{ feedId: 6, bump: pythSolBump }], 0)
+      .accounts({
+        payer: erProvider.publicKey,
+        pythStorage: PYTH_STORAGE,
+        instructionsSysvar: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+      })
+      .remainingAccounts([{ pubkey: pythSolFeed, isSigner: false, isWritable: true }])
+      .instruction();
+    await erProvider.sendAndConfirm(new web3.Transaction().add(edIx2, updateIx2), [], {
+      skipPreflight: true,
+      commitment: "confirmed",
+    });
 
-      const feedAddress = web3.PublicKey.findProgramAddressSync(
-          [Buffer.from("price_feed"), Buffer.from("pyth-lazer"), Buffer.from(pythLazerId)],
-          program.programId
-      )[0];
+    const solT2 = await erProvider.connection.getAccountInfo(pythSolFeed, "confirmed");
+    assert.ok(solT2);
+    assert.equal(solT2.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), t2Ms);
+    assert.equal(
+      erProgram.coder.accounts.decode("priceUpdateV3", solT2.data).priceMessage.price.toString(),
+      "18810000000"
+    );
 
-      console.log(`Initializing price feed for symbol ${pythLazerId}, pyth name ${pythName}, address: ${feedAddress.toBase58()}`);
+    // 3. Verified Stork secp256k1 update on ER (reading cloned L1 StorkConfig).
+    const storkMs = t2Ms + 50n;
+    const storkUpdate = signStorkUpdate(
+      "SOLUSD",
+      storkSolBump,
+      storkMs * 1_000_000n,
+      187_600_000_000_000_000_000n
+    );
+    const storkTx = await erProgram.methods
+      .updateStorkFeeds([storkUpdate])
+      .accounts({
+        payer: erProvider.publicKey,
+        storkConfig: STORK_CONFIG,
+      })
+      .remainingAccounts([{ pubkey: storkSolFeed, isSigner: false, isWritable: true }])
+      .transaction();
+    await erProvider.sendAndConfirm(storkTx, [], { skipPreflight: true, commitment: "confirmed" });
 
-      let acc = await provider.connection.getAccountInfo(feedAddress);
+    const storkInfo = await erProvider.connection.getAccountInfo(storkSolFeed, "confirmed");
+    assert.ok(storkInfo && storkInfo.data.length === 144);
+    assert.equal(storkInfo.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), storkMs);
+    assert.equal(
+      erProgram.coder.accounts.decode("priceUpdateV3", storkInfo.data).priceMessage.price.toString(),
+      "187600000000000"
+    );
 
-      if (acc && acc.owner.toBase58() == "DELeGGvXpWV2fqJUhqcF5ZSYMS4JTLjteaAMARRSaeSh") {
-        // Undelegate the price feed
-        console.log(`Undelegate price feed for symbol ${pythLazerId}`);
-        await ephemeralProgram.methods.undelegatePriceFeed("pyth-lazer", pythLazerId).accounts({
-          payer: anchor.getProvider().publicKey,
-          priceFeed: feedAddress,
-        }).rpc();
-        await new Promise(resolve => setTimeout(resolve, 3000));
-      }
-
-      if(acc && acc.owner != web3.SystemProgram.programId) {
-        // Close the price feed
-        await program.methods.closePriceFeed("pyth-lazer", pythLazerId).accounts({
-          payer: anchor.getProvider().publicKey,
-        }).rpc();
-      }
-
-      // Initialize the price feed
-      const tx = await program.methods.initializePriceFeed("pyth-lazer", pythLazerId, Array.from(feedAddress.toBytes()), 8).accounts({
-        payer: anchor.getProvider().publicKey,
-      }).rpc();
-      console.log(`Initialized price feed for symbol ${pythLazerId}, tx: ${tx}`);
-
-      // Delegate the price feed
-      const tx2 = await program.methods.delegatePriceFeed("pyth-lazer", pythLazerId).accounts({
-        payer: anchor.getProvider().publicKey,
-      }).rpc();
-      console.log(`Delegated price feed for symbol ${pythLazerId}, tx: ${tx2}`);
+    // 4. Consumer `sample()` (`PriceUpdateV2::try_deserialize_unchecked`) works on ER for both
+    //    144B resized and 134B legacy confined feeds.
+    for (const feed of [pythSolFeed, pythEthFeed]) {
+      const sampleTx = await erProgram.methods
+        .sample()
+        .accounts({ priceUpdate: feed })
+        .transaction();
+      await erProvider.sendAndConfirm(sampleTx, [], { skipPreflight: true, commitment: "confirmed" });
     }
   });
-
 });

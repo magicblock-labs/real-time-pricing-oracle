@@ -814,6 +814,10 @@ dependencies = [
  "borsh 1.8.1",
  "ephemeral-rollups-sdk",
  "pyth-solana-receiver-sdk",
+ "solana-instructions-sysvar",
+ "solana-keccak-hasher",
+ "solana-sdk-ids",
+ "solana-secp256k1-recover",
 ]
 
 [[package]]
