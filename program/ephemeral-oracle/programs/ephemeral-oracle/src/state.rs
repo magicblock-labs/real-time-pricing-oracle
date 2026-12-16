@@ -6,9 +6,7 @@ use crate::{OracleError, ID};
 pub(crate) const SEED_PREFIX: &[u8] = b"price_feed";
 pub(crate) const PYTH_PROVIDER_SEED: &[u8] = b"pyth-lazer";
 pub(crate) const STORK_PROVIDER_SEED: &[u8] = b"stork-oracle";
-/// Maximum allowed forward clock skew for source timestamps relative to Solana `Clock`.
 pub(crate) const MAX_FUTURE_DRIFT_SECS: i64 = 60;
-/// Stork prices arrive at 10^18 precision and are stored quantized by 10^6 (10^12).
 pub(crate) const STORK_QUANTIZATION_DIVISOR: i128 = 1_000_000;
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -30,13 +28,6 @@ pub struct StorkFeedUpdate {
     pub v: u8,
 }
 
-/// Existing ER feed bytes use the Pyth receiver field layout under an oracle discriminator.
-///
-/// Serialized size with `VerificationLevel::Full` is 133 bytes (`0..133`). Accounts with
-/// length >= 141 bytes (all 144-byte accounts, including 134-byte feeds migrated via
-/// `resize_price_feed`) additionally store `publish_time_ms: i64` (little-endian) at
-/// bytes `133..141`. Existing readers using `PriceUpdateV2::try_deserialize_unchecked` or
-/// Anchor's 4-field `PriceUpdateV3` layout ignore those trailing bytes.
 #[account]
 #[derive(BorshSchema)]
 pub struct PriceUpdateV3 {
@@ -47,8 +38,6 @@ pub struct PriceUpdateV3 {
 }
 
 impl PriceUpdateV3 {
-    // Preserve the original allocation (144 bytes), which fits the 133-byte Borsh payload
-    // plus the trailing 8-byte millisecond source timestamp (`133..141`).
     pub const SPACE: usize = 8 + core::mem::size_of::<Self>();
     pub const PUBLISH_TIME_MS_OFFSET: usize = 133;
     pub const EXTENDED_LEN: usize = Self::PUBLISH_TIME_MS_OFFSET + core::mem::size_of::<i64>();
@@ -95,8 +84,6 @@ impl PriceUpdateV3 {
         };
     }
 
-    /// Reads the trailing millisecond source timestamp from raw feed account bytes.
-    /// Returns `None` for un-migrated 134-byte accounts or before the first sub-second write.
     pub fn read_publish_time_ms(data: &[u8]) -> Option<i64> {
         let slice: [u8; 8] = data
             .get(Self::PUBLISH_TIME_MS_OFFSET..Self::EXTENDED_LEN)?
@@ -125,16 +112,14 @@ pub(crate) fn verify_feed_pda(
     Ok(())
 }
 
-/// Applies a verified observation to a `PriceUpdateV3` account while preserving
-/// both 134-byte legacy accounts and 144-byte extended accounts (`publish_time_ms` at `133..141`).
 pub(crate) fn apply_verified_update<'info>(
     account: &'info AccountInfo<'info>,
     clock: &Clock,
     timestamp_ns: u64,
     price: i64,
 ) -> Result<()> {
-    let time_sec = publish_time_secs(timestamp_ns);
-    let time_ms = publish_time_ms(timestamp_ns);
+    let time_sec = (timestamp_ns / 1_000_000_000) as i64;
+    let time_ms = (timestamp_ns / 1_000_000) as i64;
     require!(
         time_sec <= clock.unix_timestamp.saturating_add(MAX_FUTURE_DRIFT_SECS),
         OracleError::TimestampInFuture
@@ -143,8 +128,7 @@ pub(crate) fn apply_verified_update<'info>(
     let mut feed = Account::<PriceUpdateV3>::try_from(account)?;
     let data_len = {
         let data = account.try_borrow_data()?;
-        let stored_ms = PriceUpdateV3::read_publish_time_ms(&data);
-        let should_apply = match stored_ms {
+        let should_apply = match PriceUpdateV3::read_publish_time_ms(&data) {
             Some(prev_ms) => time_ms > prev_ms,
             None => feed.posted_slot == 0 || time_sec >= feed.price_message.publish_time,
         };
@@ -175,14 +159,6 @@ pub(crate) fn format_u32(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {
             return &buf[idx..];
         }
     }
-}
-
-pub(crate) fn publish_time_secs(timestamp_ns: u64) -> i64 {
-    (timestamp_ns / 1_000_000_000) as i64
-}
-
-pub(crate) fn publish_time_ms(timestamp_ns: u64) -> i64 {
-    (timestamp_ns / 1_000_000) as i64
 }
 
 #[cfg(test)]

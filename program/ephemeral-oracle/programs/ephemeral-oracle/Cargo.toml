@@ -21,6 +21,7 @@ idl-build = ["anchor-lang/idl-build"]
 anchor-lang = "1.2.2"
 borsh = { version = "1.8.1", features = ["unstable__schema"] }
 ephemeral-rollups-sdk = { version = "0.20.0", features = ["anchor"] }
+pyth-lazer-protocol = "0.50.0"
 pyth-solana-receiver-sdk = "2.0.0"
 solana-instructions-sysvar = "3.0.1"
 solana-keccak-hasher = "3.1.0"

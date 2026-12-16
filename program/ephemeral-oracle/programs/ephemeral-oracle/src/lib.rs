@@ -43,8 +43,6 @@ pub mod ephemeral_oracle {
         Ok(())
     }
 
-    /// Expands a legacy 134-byte feed account to `PriceUpdateV3::SPACE` (144 bytes) on base layer
-    /// so it can store the trailing millisecond source timestamp (`bytes 133..141`) in-place.
     pub fn resize_price_feed(
         ctx: Context<ResizePriceFeed>,
         _provider: String,
@@ -53,7 +51,6 @@ pub mod ephemeral_oracle {
         ensure_oracle(&ctx.accounts.payer)?;
         let info = ctx.accounts.price_feed.to_account_info();
         let mut data = info.try_borrow_mut_data()?;
-        // If expanded from a 134-byte account, upper 7 bytes of `133..141` are zero; clear byte 133 too.
         if data[PriceUpdateV3::PUBLISH_TIME_MS_OFFSET + 1..PriceUpdateV3::EXTENDED_LEN] == [0u8; 7]
         {
             data[PriceUpdateV3::PUBLISH_TIME_MS_OFFSET] = 0;
@@ -61,9 +58,6 @@ pub mod ephemeral_oracle {
         Ok(())
     }
 
-    /// Atomically verifies Pyth Lazer Ed25519 signatures via the preceding `Ed25519` precompile
-    /// instruction against Pyth's read-only `Storage` account and updates the paired writable
-    /// feed PDAs in ascending address order.
     pub fn update_pyth_feeds<'info>(
         ctx: Context<'info, UpdatePythFeeds<'info>>,
         messages: Vec<Vec<u8>>,
@@ -85,7 +79,6 @@ pub mod ephemeral_oracle {
             ed25519_instruction_index,
             clock.unix_timestamp,
         )?;
-        // Sort by (feed_id, timestamp_us) so duplicate feed IDs across messages pick the newest.
         observations.sort_unstable_by_key(|obs| (obs.feed_id, obs.timestamp_us));
 
         let mut previous = None;
@@ -97,7 +90,6 @@ pub mod ephemeral_oracle {
             let symbol = format_u32(target.feed_id, &mut id_buf);
             verify_feed_pda(account, PYTH_PROVIDER_SEED, symbol, target.bump)?;
 
-            // Pick the highest timestamp observation for `target.feed_id`.
             let upper = observations.partition_point(|obs| obs.feed_id <= target.feed_id);
             let obs = upper
                 .checked_sub(1)
@@ -114,8 +106,6 @@ pub mod ephemeral_oracle {
         Ok(())
     }
 
-    /// Atomically verifies Stork secp256k1 signatures against Stork's read-only `stork_config`
-    /// account and updates the paired writable feed PDAs in ascending address order.
     pub fn update_stork_feeds<'info>(
         ctx: Context<'info, UpdateStorkFeeds<'info>>,
         updates: Vec<StorkFeedUpdate>,
@@ -140,17 +130,7 @@ pub mod ephemeral_oracle {
                 update.symbol.as_bytes(),
                 update.bump,
             )?;
-            verify_stork_evm_signature(
-                &stork_evm_pubkey,
-                &update.symbol,
-                update.timestamp_ns,
-                update.quantized_value,
-                &update.publisher_merkle_root,
-                &update.value_compute_alg_hash,
-                &update.r,
-                &update.s,
-                update.v,
-            )?;
+            verify_stork_evm_signature(&stork_evm_pubkey, update)?;
 
             let price = i64::try_from(update.quantized_value / STORK_QUANTIZATION_DIVISOR)
                 .map_err(|_| error!(OracleError::PriceOutOfRange))?;
@@ -164,7 +144,7 @@ pub mod ephemeral_oracle {
         provider: String,
         symbol: String,
     ) -> Result<()> {
-        ctx.accounts.delegate(&ctx.bumps, &provider, &symbol)
+        ctx.accounts.delegate(&provider, &symbol)
     }
 
     pub fn undelegate_price_feed(
@@ -195,7 +175,6 @@ pub mod ephemeral_oracle {
             let data = feed_info.try_borrow_data()?;
             PriceUpdateV3::read_publish_time_ms(&data)
         };
-        // This example uses feeds initialized with the PDA address as the feed ID.
         let feed_id = feed.key().to_bytes();
         let price_update = feed.receiver_update();
         let price = price_update.get_price_no_older_than(&Clock::get()?, 60, &feed_id)?;
@@ -217,8 +196,6 @@ pub mod ephemeral_oracle {
         Ok(())
     }
 }
-
-/* -------------------- Accounts -------------------- */
 
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String, feed_id: [u8; 32], exponent: i32)]
@@ -256,9 +233,9 @@ pub struct ResizePriceFeed<'info> {
 #[derive(Accounts)]
 pub struct UpdatePythFeeds<'info> {
     pub payer: Signer<'info>,
-    /// CHECK: Verified in handler for official Pyth Lazer Storage address, owner, and discriminator.
+    /// CHECK: Verified against PYTH_STORAGE_ID, PYTH_LAZER_PROGRAM_ID, and discriminator.
     pub pyth_storage: UncheckedAccount<'info>,
-    /// CHECK: Solana Instructions sysvar.
+    /// CHECK: Solana instructions sysvar.
     #[account(address = instructions::ID)]
     pub instructions_sysvar: UncheckedAccount<'info>,
 }
@@ -266,7 +243,7 @@ pub struct UpdatePythFeeds<'info> {
 #[derive(Accounts)]
 pub struct UpdateStorkFeeds<'info> {
     pub payer: Signer<'info>,
-    /// CHECK: Verified in handler for official Stork Config address, owner, and discriminator.
+    /// CHECK: Verified against STORK_CONFIG_ID, STORK_PROGRAM_ID, and discriminator.
     pub stork_config: UncheckedAccount<'info>,
 }
 
@@ -275,7 +252,7 @@ pub struct UpdateStorkFeeds<'info> {
 pub struct ClosePriceFeed<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    /// CHECK: PDA to close
+    /// CHECK: PDA to close.
     #[account(
         mut,
         seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],

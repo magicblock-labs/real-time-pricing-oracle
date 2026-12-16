@@ -1,19 +1,11 @@
-use anchor_lang::{
-    prelude::{borsh::BorshSerialize, *},
-    solana_program::{
-        instruction::Instruction, program::invoke_signed, system_instruction, system_program,
-    },
-};
+use anchor_lang::{prelude::*, solana_program::system_program};
 use ephemeral_rollups_sdk::{
     anchor::commit,
+    cpi::{delegate_account_with_any_validator, DelegateAccounts, DelegateConfig},
     ephem::commit_and_undelegate_accounts,
-    types::DelegateAccountArgs,
-    utils::{close_pda_with_system_transfer, create_pda},
 };
 
 use crate::{ensure_oracle, state::SEED_PREFIX};
-
-const DELEGATE_WITH_ANY_VALIDATOR: u64 = 19;
 
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String)]
@@ -27,7 +19,7 @@ pub struct DelegatePriceFeed<'info> {
         bump
     )]
     pub price_feed: UncheckedAccount<'info>,
-    /// CHECK: The buffer account
+    /// CHECK: delegation buffer PDA
     #[account(
         mut,
         seeds = [b"buffer", price_feed.key().as_ref()],
@@ -35,7 +27,7 @@ pub struct DelegatePriceFeed<'info> {
         seeds::program = crate::id()
     )]
     pub buffer_price_feed: UncheckedAccount<'info>,
-    /// CHECK: The delegation record account
+    /// CHECK: delegation record PDA
     #[account(
         mut,
         seeds = [b"delegation", price_feed.key().as_ref()],
@@ -43,7 +35,7 @@ pub struct DelegatePriceFeed<'info> {
         seeds::program = delegation_program.key()
     )]
     pub delegation_record_price_feed: UncheckedAccount<'info>,
-    /// CHECK: The delegation metadata account
+    /// CHECK: delegation metadata PDA
     #[account(
         mut,
         seeds = [b"delegation-metadata", price_feed.key().as_ref()],
@@ -51,10 +43,10 @@ pub struct DelegatePriceFeed<'info> {
         seeds::program = delegation_program.key()
     )]
     pub delegation_metadata_price_feed: UncheckedAccount<'info>,
-    /// CHECK: The owner program of the delegated account PDA.
+    /// CHECK: owner program
     #[account(address = crate::id())]
     pub owner_program: UncheckedAccount<'info>,
-    /// CHECK: The delegation program.
+    /// CHECK: delegation program
     #[account(address = ephemeral_rollups_sdk::id())]
     pub delegation_program: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
@@ -76,88 +68,25 @@ pub struct UndelegatePriceFeed<'info> {
 }
 
 impl DelegatePriceFeed<'_> {
-    pub(crate) fn delegate(
-        &self,
-        bumps: &DelegatePriceFeedBumps,
-        provider: &str,
-        symbol: &str,
-    ) -> Result<()> {
+    pub(crate) fn delegate(&self, provider: &str, symbol: &str) -> Result<()> {
         ensure_oracle(&self.payer)?;
-
-        let payer = self.payer.to_account_info();
-        let system = self.system_program.to_account_info();
-        let feed = self.price_feed.to_account_info();
-        let buffer = self.buffer_price_feed.to_account_info();
-        let feed_key = *feed.key;
-        let feed_bump = [bumps.price_feed];
-        let buffer_bump = [bumps.buffer_price_feed];
-        let seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()];
-        let [prefix, provider, symbol] = seeds;
-        let feed_seeds: &[&[u8]] = &[prefix, provider, symbol, &feed_bump];
-        let buffer_seeds: &[&[u8]] = &[b"buffer", feed_key.as_ref(), &buffer_bump];
-
-        // DLP reads the original price data from the buffer after the feed is reassigned.
-        create_pda(
-            &buffer,
-            self.owner_program.key,
-            feed.data_len(),
-            &[buffer_seeds],
-            &system,
-            &payer,
-            true,
+        delegate_account_with_any_validator(
+            DelegateAccounts {
+                payer: &self.payer.to_account_info(),
+                pda: &self.price_feed.to_account_info(),
+                owner_program: &self.owner_program.to_account_info(),
+                buffer: &self.buffer_price_feed.to_account_info(),
+                delegation_record: &self.delegation_record_price_feed.to_account_info(),
+                delegation_metadata: &self.delegation_metadata_price_feed.to_account_info(),
+                delegation_program: &self.delegation_program.to_account_info(),
+                system_program: &self.system_program.to_account_info(),
+            },
+            &[SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
+            DelegateConfig {
+                commit_frequency_ms: u32::MAX,
+                validator: Some(system_program::id()),
+            },
         )?;
-        buffer
-            .try_borrow_mut_data()?
-            .copy_from_slice(&feed.try_borrow_data()?);
-        feed.try_borrow_mut_data()?.fill(0);
-
-        if feed.owner != system.key {
-            feed.assign(system.key);
-        }
-        if feed.owner != self.delegation_program.key {
-            invoke_signed(
-                &system_instruction::assign(feed.key, self.delegation_program.key),
-                &[feed.clone(), system.clone()],
-                &[feed_seeds],
-            )?;
-        }
-
-        let args = DelegateAccountArgs {
-            commit_frequency_ms: u32::MAX,
-            seeds: seeds.iter().map(|seed| seed.to_vec()).collect(),
-            validator: Some(system_program::id()),
-        };
-        let mut data = DELEGATE_WITH_ANY_VALIDATOR.to_le_bytes().to_vec();
-        args.serialize(&mut data)
-            .map_err(|_| ProgramError::InvalidInstructionData)?;
-
-        let instruction = Instruction {
-            program_id: self.delegation_program.key(),
-            accounts: vec![
-                AccountMeta::new(*payer.key, true),
-                AccountMeta::new(*feed.key, true),
-                AccountMeta::new_readonly(self.owner_program.key(), false),
-                AccountMeta::new(*buffer.key, false),
-                AccountMeta::new(self.delegation_record_price_feed.key(), false),
-                AccountMeta::new(self.delegation_metadata_price_feed.key(), false),
-                AccountMeta::new_readonly(system_program::id(), false),
-            ],
-            data,
-        };
-        invoke_signed(
-            &instruction,
-            &[
-                payer.clone(),
-                feed,
-                self.owner_program.to_account_info(),
-                buffer.clone(),
-                self.delegation_record_price_feed.to_account_info(),
-                self.delegation_metadata_price_feed.to_account_info(),
-                system.clone(),
-            ],
-            &[feed_seeds],
-        )?;
-        close_pda_with_system_transfer(&buffer, &[buffer_seeds], &payer, &system)?;
         Ok(())
     }
 }

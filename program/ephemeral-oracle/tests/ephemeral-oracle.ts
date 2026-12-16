@@ -476,11 +476,25 @@ describe("ephemeral-oracle", () => {
       .accounts({ payer: provider.publicKey })
       .rpc({ commitment: "confirmed" });
 
-    // Delegate the legacy 134-byte ETH feed WITHOUT resizing on L1, mirroring live confined feeds.
     await program.methods
       .delegatePriceFeed("pyth-lazer", "2")
       .accounts({ payer: provider.publicKey })
       .rpc({ commitment: "confirmed" });
+
+    const dlpId = new web3.PublicKey("DELeGGvXpWV2fqJUhqcF5ZSYMS4JTLjteaAMARRSaeSh");
+    for (const feed of [storkSolFeed, pythSolFeed, pythEthFeed]) {
+      const [record] = web3.PublicKey.findProgramAddressSync(
+        [Buffer.from("delegation"), feed.toBuffer()],
+        dlpId
+      );
+      const recordInfo = await provider.connection.getAccountInfo(record, "confirmed");
+      assert.ok(recordInfo);
+      assert.deepEqual(
+        recordInfo.data.subarray(8, 40),
+        web3.SystemProgram.programId.toBuffer(),
+        "feed must be delegated as a confined account"
+      );
+    }
   });
 
   it("reads and updates 144B and legacy 134B confined feeds (Pyth + Stork verified) on ER when PROVIDER_ENDPOINT is set", async function () {
