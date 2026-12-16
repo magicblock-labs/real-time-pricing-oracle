@@ -8,8 +8,9 @@ use ratchet_rs::{
     deflate::DeflateExtProvider, HeaderValue, Message, PayloadType, TryIntoRequest, UpgradedClient,
     WebSocketClientBuilder, WebSocketStream,
 };
+use rustls::pki_types::ServerName;
 use tokio::{net::TcpStream, time};
-use tokio_native_tls::TlsConnector;
+use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 use url::Url;
 
@@ -50,7 +51,8 @@ impl Subscription {
         let UpgradedClient { mut websocket, .. } = time::timeout(Duration::from_secs(10), async {
             let socket = TcpStream::connect((host, port)).await?;
             let stream: Box<dyn WebSocketStream> = if url.scheme() == "wss" {
-                Box::new(tls.connect(host, socket).await?)
+                let server_name = ServerName::try_from(host.to_owned())?;
+                Box::new(tls.connect(server_name, socket).await?)
             } else {
                 Box::new(socket)
             };
@@ -62,18 +64,19 @@ impl Subscription {
             )
         })
         .await??;
-        websocket
-            .write(self.request.as_bytes(), PayloadType::Text)
-            .await?;
+        for req in &self.requests {
+            websocket.write(req.as_bytes(), PayloadType::Text).await?;
+        }
         info!(
             host,
             feeds = self.source.len(),
+            subscriptions = self.requests.len(),
             "Requested oracle feed subscription"
         );
 
         let mut bytes = BytesMut::new();
         let mut observations = Observations {
-            prices: Vec::with_capacity(self.source.len()),
+            items: Vec::with_capacity(self.source.len()),
             invalid: 0,
         };
         let mut report = Instant::now();
@@ -95,7 +98,7 @@ impl Subscription {
             match message {
                 Message::Text => {
                     match self.source.decode(&bytes, &mut observations) {
-                        Ok(()) => latest.record(&observations.prices),
+                        Ok(()) => latest.record(&observations.items),
                         Err(FrameError::Invalid) => observations.invalid += 1,
                         Err(FrameError::Rejected) => {
                             return Err("feed subscription rejected".into())

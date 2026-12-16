@@ -3,15 +3,17 @@ mod feed;
 mod instructions;
 mod publisher;
 
+use std::{error::Error, sync::Arc, time::Duration};
+
 use clap::Parser;
+use rustls::{ClientConfig, RootCertStore};
 use solana_commitment_config::CommitmentConfig;
 use solana_keypair::Keypair;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_signer::Signer;
-use std::{error::Error, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
-use tokio_native_tls::{native_tls::TlsConnector as NativeTlsConnector, TlsConnector};
-use tracing::{info, info_span, Instrument};
+use tokio_rustls::TlsConnector;
+use tracing::{info, info_span, warn, Instrument};
 use url::Url;
 
 use args::Args;
@@ -49,8 +51,15 @@ async fn main() -> Result<()> {
         Duration::from_secs(3),
         CommitmentConfig::confirmed(),
     );
-    let tls = TlsConnector::from(NativeTlsConnector::new()?);
-    info!(node, payer = %payer.pubkey(), feeds = accounts.len(), subscriptions = subscriptions.len(), flush_ms = period.as_millis(), "Starting oracle");
+    let tls = build_tls_connector()?;
+    info!(
+        node,
+        payer = %payer.pubkey(),
+        feeds = accounts.len(),
+        subscriptions = subscriptions.len(),
+        flush_ms = period.as_millis(),
+        "Starting oracle"
+    );
 
     let mut readers = JoinSet::new();
     for subscription in subscriptions {
@@ -69,4 +78,24 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn build_tls_connector() -> Result<TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    let cert_result = rustls_native_certs::load_native_certs();
+    for err in cert_result.errors {
+        warn!(%err, "Ignoring unreadable native root certificate");
+    }
+    let (added, _) = roots.add_parsable_certificates(cert_result.certs);
+    if added == 0 {
+        return Err("no native TLS root certificates available".into());
+    }
+    #[allow(deprecated)]
+    // Matches reqwest's ring TLS backend without pulling a second crypto crate.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
 }

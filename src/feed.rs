@@ -4,8 +4,8 @@ mod stream;
 
 use std::{collections::HashMap, fmt::Display, hash::Hash, sync::Arc, time::Duration};
 
-use borsh::BorshSerialize;
 use solana_pubkey::Pubkey;
+use tracing::warn;
 
 use crate::{args::Args, instructions::ID, Result};
 
@@ -29,15 +29,20 @@ impl Feeds {
             urls,
             auth: args.auth_header.clone(),
         });
+        let pyth_chunk_size = pyth::MAX_FEEDS_PER_SUBSCRIPTION.min(args.batch_size as usize);
         let mut subscriptions = if args.catalog {
+            if !args.cleaned_price_feeds().is_empty() || args.channel.is_some() {
+                warn!("--catalog takes precedence; ignoring ORACLE_PRICE_FEEDS and ORACLE_CHANNEL");
+            }
             pyth::Selection::Catalog
-                .subscriptions(upstream, &mut accounts)
+                .subscriptions(upstream, pyth_chunk_size, &mut accounts)
                 .await?
         } else {
-            let names = if args.price_feeds.is_empty() {
+            let cleaned = args.cleaned_price_feeds();
+            let names: Vec<&str> = if cleaned.is_empty() {
                 vec!["SOLUSD"]
             } else {
-                args.price_feeds.iter().map(|name| name.trim()).collect()
+                cleaned.iter().map(String::as_str).collect()
             };
             if upstream.urls.iter().any(|url| url.contains("stork")) {
                 vec![Subscription::stork(upstream, names, &mut accounts)?]
@@ -46,23 +51,23 @@ impl Feeds {
                     channel: args.channel.as_deref(),
                     names: &names,
                 }
-                .subscriptions(upstream, &mut accounts)
+                .subscriptions(upstream, pyth_chunk_size, &mut accounts)
                 .await?
             }
         };
-        if let Some(auth) = &args.stork_auth_header {
+
+        if let Some((stork_urls, stork_auth, stork_feeds)) = args.stork_config()? {
+            let names: Vec<&str> = stork_feeds.iter().map(String::as_str).collect();
             subscriptions.push(Subscription::stork(
                 Arc::new(Upstream {
-                    urls: args.stork_ws_urls.clone(),
-                    auth: auth.clone(),
+                    urls: stork_urls,
+                    auth: stork_auth,
                 }),
-                args.stork_price_feeds
-                    .iter()
-                    .map(|name| name.trim())
-                    .collect(),
+                names,
                 &mut accounts,
             )?);
         }
+
         let period = subscriptions
             .iter()
             .map(|sub| sub.period)
@@ -76,47 +81,72 @@ impl Feeds {
     }
 }
 
-/// Variant order and seed strings must match the oracle program.
-#[derive(Clone, Copy, BorshSerialize)]
-pub enum Provider {
-    Pyth,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedKind {
+    Pyth(u32),
     Stork,
 }
 
-impl Provider {
-    fn seed(self) -> &'static [u8] {
+impl FeedKind {
+    fn provider_seed(self) -> &'static [u8] {
         match self {
-            Self::Pyth => b"pyth-lazer",
+            Self::Pyth(_) => b"pyth-lazer",
             Self::Stork => b"stork-oracle",
         }
     }
 }
 
-/// Keep provider timestamps at nanosecond precision when coalescing observations.
-#[derive(Clone, Copy, BorshSerialize)]
-pub struct Price {
+#[derive(Clone, Debug)]
+pub struct StorkSignedPrice {
     pub timestamp_ns: u64,
-    pub value: i64,
+    pub quantized_value: i128,
+    pub publisher_merkle_root: [u8; 32],
+    pub value_compute_alg_hash: [u8; 32],
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+    pub v: u8,
+}
+
+#[derive(Clone)]
+pub enum Observation {
+    Pyth {
+        timestamp_ns: u64,
+        /// Raw signed Pyth Lazer `SolanaMessage` bytes shared across feeds in the same frame.
+        message: Arc<Vec<u8>>,
+    },
+    Stork(StorkSignedPrice),
+}
+
+impl Observation {
+    pub fn timestamp_ns(&self) -> u64 {
+        match self {
+            Self::Pyth { timestamp_ns, .. } => *timestamp_ns,
+            Self::Stork(update) => update.timestamp_ns,
+        }
+    }
 }
 
 pub struct Feed {
-    pub provider: Provider,
+    pub kind: FeedKind,
     pub symbol: String,
     pub address: Pubkey,
+    pub bump: u8,
 }
 
 impl Feed {
-    pub fn new(provider: Provider, symbol: String) -> Option<Self> {
+    pub fn new(kind: FeedKind, symbol: String) -> Option<Self> {
         if symbol.is_empty() || symbol.len() > 32 {
             return None;
         }
-        let address =
-            Pubkey::find_program_address(&[b"price_feed", provider.seed(), symbol.as_bytes()], &ID)
-                .0;
+        let (address, bump) = Pubkey::find_program_address(
+            &[b"price_feed", kind.provider_seed(), symbol.as_bytes()],
+            &ID,
+        );
         Some(Self {
-            provider,
+            kind,
             symbol,
             address,
+            bump,
         })
     }
 }
@@ -128,7 +158,7 @@ struct Upstream {
 
 pub struct Subscription {
     upstream: Arc<Upstream>,
-    request: String,
+    requests: Vec<String>,
     period: Duration,
     source: Source,
 }
@@ -151,7 +181,7 @@ impl Source {
         bytes: &[u8],
         observations: &mut Observations,
     ) -> std::result::Result<(), FrameError> {
-        observations.prices.clear();
+        observations.items.clear();
         match self {
             Self::Pyth(source) => source.decode(bytes, observations),
             Self::Stork(source) => source.decode(bytes, observations),
@@ -160,34 +190,19 @@ impl Source {
 }
 
 struct Observations {
-    prices: Vec<(usize, Price)>,
+    items: Vec<(usize, Observation)>,
     invalid: usize,
 }
 
-impl Observations {
-    fn push(&mut self, index: usize, timestamp_ns: Option<u64>, value: Option<i64>) {
-        if let Some((timestamp_ns, value)) = timestamp_ns.zip(value) {
-            self.prices.push((
-                index,
-                Price {
-                    timestamp_ns,
-                    value,
-                },
-            ));
-        } else {
-            self.invalid += 1;
-        }
-    }
-}
-
+#[derive(Debug)]
 enum FrameError {
     Invalid,
     Rejected,
 }
 
 fn register<K: Display + Eq + Hash>(
-    provider: Provider,
     keys: Vec<K>,
+    kind_for: impl Fn(&K) -> FeedKind,
     accounts: &mut Vec<Feed>,
 ) -> Result<HashMap<K, usize>> {
     if keys.is_empty() {
@@ -195,7 +210,7 @@ fn register<K: Display + Eq + Hash>(
     }
     let mut indices = HashMap::with_capacity(keys.len());
     for key in keys {
-        let feed = Feed::new(provider, key.to_string())
+        let feed = Feed::new(kind_for(&key), key.to_string())
             .ok_or_else(|| format!("invalid feed symbol: {key}"))?;
         if accounts.iter().any(|other| other.address == feed.address) {
             return Err(format!("duplicate feed: {key}").into());

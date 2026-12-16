@@ -10,14 +10,16 @@ upstream WebSockets and writes price updates to an MBV V2 validator.
 Use one publisher per ER target. Upgrade the oracle program under its existing
 program ID on the base chain first, then make sure the target ER is running that
 revision. If the ER preloads the program from a local binary, update that copy
-too. Existing feeds do not need to be reallocated or redelegated.
+too.
 
-Stop the old publisher and let its outstanding sends settle before starting
-the new one. The new publisher requires
-`update_price_feeds`; the upgraded program still accepts the old
-`update_price_feed` instruction, so you can roll back the publisher without
-rolling back the program. Do not overlap writers: the legacy instruction does
-not reject stale prices, and the account stores only whole publish seconds.
+Stop the old publisher before starting the new one. The upgraded program
+removes legacy unsigned writes and requires cryptographically verified
+`update_pyth_feeds` (Pyth Lazer Ed25519) or `update_stork_feeds` (Stork
+secp256k1) transactions. Existing 134-byte feeds continue receiving price
+updates in bytes `0..133` immediately; to enable trailing millisecond
+timestamps (`publish_time_ms` at bytes `133..141`) on a legacy 134-byte feed,
+undelegate it on L1, call `resize_price_feed` (expanding 134 -> 144 bytes
+in-place at the same PDA), and re-delegate it via `delegate_price_feed`.
 
 Set `ORACLE_PRIVATE_KEY` and `ORACLE_AUTH_HEADER` in the process environment, then
 point the publisher at the target validator's RPC:
@@ -26,29 +28,34 @@ point the publisher at the target validator's RPC:
 cargo run --release -- --ws-urls "ws_url1,ws_url2" --cluster "$ER_RPC_URL" --catalog
 ```
 
-`--catalog` subscribes to the checked-in Pyth feeds at their configured cadences.
+`--catalog` subscribes to the checked-in Pyth feeds at their configured cadences
+(chunked to at most 12 feeds per Pyth subscription so every signed
+`SolanaMessage` fits inside Solana's 1,232-byte legacy transaction limit).
 To publish a subset, use `--price-feeds BTCUSD,SOLUSD` instead; this defaults to
 the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints. To
 include Stork in the same publisher, set `ORACLE_STORK_WS_URLS`,
 `ORACLE_STORK_AUTH_HEADER`, and `ORACLE_STORK_PRICE_FEEDS`.
 
-Each flush sends the feeds with pending observations; it does not wait for a
-full batch. The flush interval is normally 50 ms, 200 ms for a target with only
+Each flush drains pending observations sequentially without waiting for a full
+batch. The flush interval is normally 50 ms, 200 ms for a target with only
 200 ms Pyth subscriptions, and 1 ms if a 1 ms Pyth subscription is configured.
 The publisher keeps only the newest pending observation per feed while a
 transaction is in flight. On MBV V2 a successful send already reports execution;
-the publisher looks up signature status only if the send outcome is uncertain.
-Keep the publisher pointed at one leader RPC so those lookups refer to the same
-ER. After an idle WebSocket read times out, the publisher reconnects rather than
-reusing a socket that may have a partially read message.
+the publisher looks up signature status (bounded to 90 s) only if the send
+outcome is uncertain. Keep the publisher pointed at one leader RPC so those
+lookups refer to the same ER. After an idle WebSocket read times out, the
+publisher reconnects rather than reusing a socket that may have a partially read
+message.
 
-If a batch fails because a feed account is no longer available, the publisher
-disables that feed until restart and retries the remaining observations unless
-a newer observation has replaced them. It also retries with a fresh blockhash
-when the original transaction is known not to have landed and cannot still
-execute.
+If a batch fails because a feed account is unavailable (for example, while a
+legacy feed is briefly undelegated for `resize_price_feed`), the publisher
+temporarily skips that feed, retries the remaining observations, and re-probes
+disabled feeds every 30 s so recovered feeds resume automatically without
+restarting. It also retries with a fresh blockhash when the original
+transaction is known not to have landed and cannot still execute.
 
-`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 127).
+`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 12;
+transactions are also bounded to Solana's 1,232-byte legacy wire limit).
 `ORACLE_COMPUTE_UNITS` sets the compute limit per transaction (default 1,000,000).
 Validate those limits on a disposable V2 validator before switching a target.
 

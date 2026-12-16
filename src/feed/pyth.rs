@@ -4,12 +4,23 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing::warn;
 
-use super::{register, Feed, FrameError, Observations, Provider, Source, Subscription, Upstream};
+use super::{
+    register, Feed, FeedKind, FrameError, Observation, Observations, Source, Subscription, Upstream,
+};
 use crate::Result;
+
+/// Bounds each Pyth Lazer `SolanaMessage` so `[ComputeBudget, Ed25519, update_pyth_feeds]`
+/// fits comfortably within Solana's 1,232-byte legacy transaction limit.
+pub(super) const MAX_FEEDS_PER_SUBSCRIPTION: usize = 12;
+
+const SOLANA_FORMAT_MAGIC: u32 = 2_182_742_457;
+const PAYLOAD_FORMAT_MAGIC: u32 = 2_479_346_549;
+const PYTH_HEADER_LEN: usize = 4 + 64 + 32 + 2;
 
 pub(super) struct Pyth {
     feeds: HashMap<u32, usize>,
@@ -36,20 +47,28 @@ impl Pyth {
                 warn!(%feeds, "Pyth skipped catalog feeds");
             }
         }
-        let Some(payload) = message.parsed else {
+        let Some(solana) = message.solana else {
             return Ok(());
         };
-        let timestamp_ns = payload
-            .timestamp_us
-            .parse::<u64>()
-            .map_err(|_| FrameError::Invalid)?
-            .checked_mul(1_000);
-        for feed in payload.price_feeds {
-            let Some(&index) = self.feeds.get(&feed.price_feed_id) else {
+        let raw = decode_solana_blob(&solana).ok_or(FrameError::Invalid)?;
+        let (timestamp_us, feed_ids) = parse_solana_message(&raw).ok_or(FrameError::Invalid)?;
+        let Some(timestamp_ns) = timestamp_us.checked_mul(1_000) else {
+            observations.invalid += 1;
+            return Ok(());
+        };
+
+        let shared = Arc::new(raw);
+        for feed_id in feed_ids {
+            let Some(&index) = self.feeds.get(&feed_id) else {
                 continue;
             };
-            let price = feed.price.and_then(|value| value.parse().ok());
-            observations.push(index, timestamp_ns, price);
+            observations.items.push((
+                index,
+                Observation::Pyth {
+                    timestamp_ns,
+                    message: Arc::clone(&shared),
+                },
+            ));
         }
         Ok(())
     }
@@ -60,19 +79,27 @@ impl Subscription {
         upstream: Arc<Upstream>,
         channel: &str,
         ids: Vec<u32>,
+        chunk_size: usize,
         ignore_invalid_feeds: bool,
         accounts: &mut Vec<Feed>,
     ) -> Result<Self> {
-        let request = json!({
-            "type": "subscribe",
-            "subscriptionId": 0,
-            "priceFeedIds": ids,
-            "properties": ["price"],
-            "formats": ["solana"],
-            "channel": channel,
-            "ignoreInvalidFeeds": ignore_invalid_feeds,
-        })
-        .to_string();
+        let chunk_size = chunk_size.max(1);
+        let requests = ids
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(idx, chunk)| {
+                json!({
+                    "type": "subscribe",
+                    "subscriptionId": idx + 1,
+                    "priceFeedIds": chunk,
+                    "properties": ["price"],
+                    "formats": ["solana"],
+                    "channel": channel,
+                    "ignoreInvalidFeeds": ignore_invalid_feeds,
+                })
+                .to_string()
+            })
+            .collect();
         let millis = match channel {
             "fixed_rate@200ms" => 200,
             "fixed_rate@1ms" => 1,
@@ -80,10 +107,10 @@ impl Subscription {
         };
         Ok(Self {
             upstream,
-            request,
+            requests,
             period: Duration::from_millis(millis),
             source: Source::Pyth(Pyth {
-                feeds: register(Provider::Pyth, ids, accounts)?,
+                feeds: register(ids, |&id| FeedKind::Pyth(id), accounts)?,
             }),
         })
     }
@@ -101,6 +128,7 @@ impl Selection<'_> {
     pub(super) async fn subscriptions(
         self,
         upstream: Arc<Upstream>,
+        chunk_size: usize,
         accounts: &mut Vec<Feed>,
     ) -> Result<Vec<Subscription>> {
         let symbols: Vec<PythSymbol> =
@@ -118,7 +146,14 @@ impl Selection<'_> {
                 groups
                     .into_iter()
                     .map(|(channel, ids)| {
-                        Subscription::pyth(Arc::clone(&upstream), &channel, ids, true, accounts)
+                        Subscription::pyth(
+                            Arc::clone(&upstream),
+                            &channel,
+                            ids,
+                            chunk_size,
+                            true,
+                            accounts,
+                        )
                     })
                     .collect()
             }
@@ -126,7 +161,6 @@ impl Selection<'_> {
                 let ids = match feed_ids(&symbols, names) {
                     Ok(ids) => ids,
                     Err(_) => {
-                        // Resolve the whole subscription against one catalog.
                         let symbols = fetch_symbols().await?;
                         feed_ids(&symbols, names)
                             .map_err(|name| format!("unknown Pyth feed: {name}"))?
@@ -134,7 +168,7 @@ impl Selection<'_> {
                 };
                 let channel = channel.unwrap_or("fixed_rate@50ms");
                 Ok(vec![Subscription::pyth(
-                    upstream, channel, ids, false, accounts,
+                    upstream, channel, ids, chunk_size, false, accounts,
                 )?])
             }
         }
@@ -180,20 +214,205 @@ struct PythFrame<'a> {
     kind: Option<&'a str>,
     ignored_invalid_feed_ids: Option<Map<String, Value>>,
     #[serde(borrow)]
-    parsed: Option<PythPayload<'a>>,
+    solana: Option<SolanaBlob<'a>>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PythPayload<'a> {
-    timestamp_us: &'a str,
-    #[serde(borrow)]
-    price_feeds: Vec<PythPrice<'a>>,
+struct SolanaBlob<'a> {
+    encoding: Option<&'a str>,
+    data: &'a str,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PythPrice<'a> {
-    price_feed_id: u32,
-    price: Option<&'a str>,
+fn decode_solana_blob(blob: &SolanaBlob<'_>) -> Option<Vec<u8>> {
+    match blob.encoding.unwrap_or("base64") {
+        "base64" => BASE64.decode(blob.data).ok(),
+        "hex" => decode_hex_vec(blob.data),
+        _ => None,
+    }
+}
+
+fn decode_hex_vec(input: &str) -> Option<Vec<u8>> {
+    let hex = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+        .unwrap_or(input);
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validates a Pyth Lazer `SolanaMessage` and returns `(timestamp_us, feed_ids_with_price)`.
+fn parse_solana_message(raw: &[u8]) -> Option<(u64, Vec<u32>)> {
+    if raw.len() < PYTH_HEADER_LEN {
+        return None;
+    }
+    if u32::from_le_bytes(raw[0..4].try_into().ok()?) != SOLANA_FORMAT_MAGIC {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_le_bytes(raw[100..102].try_into().ok()?));
+    if PYTH_HEADER_LEN + payload_len != raw.len() {
+        return None;
+    }
+    parse_payload(&raw[PYTH_HEADER_LEN..])
+}
+
+fn parse_payload(payload: &[u8]) -> Option<(u64, Vec<u32>)> {
+    let mut cursor = 0usize;
+    let magic = take_u32_le(payload, &mut cursor)?;
+    if magic != PAYLOAD_FORMAT_MAGIC {
+        return None;
+    }
+    let timestamp_us = take_u64_le(payload, &mut cursor)?;
+    let _channel = take_u8(payload, &mut cursor)?;
+    let num_feeds = usize::from(take_u8(payload, &mut cursor)?);
+    let mut feeds = Vec::with_capacity(num_feeds);
+
+    for _ in 0..num_feeds {
+        let feed_id = take_u32_le(payload, &mut cursor)?;
+        let num_props = usize::from(take_u8(payload, &mut cursor)?);
+        let mut has_price = false;
+        for _ in 0..num_props {
+            match take_u8(payload, &mut cursor)? {
+                0 => {
+                    let price = take_i64_le(payload, &mut cursor)?;
+                    if price != 0 {
+                        has_price = true;
+                    }
+                }
+                1 | 2 | 5 | 10 | 11 => {
+                    let _ = take_i64_le(payload, &mut cursor)?;
+                }
+                3 | 4 | 9 => {
+                    let _ = take_u16_le(payload, &mut cursor)?;
+                }
+                6 | 7 | 8 | 12 => {
+                    if take_u8(payload, &mut cursor)? != 0 {
+                        let _ = take_u64_le(payload, &mut cursor)?;
+                    }
+                }
+                13 => {
+                    if take_u8(payload, &mut cursor)? != 0 {
+                        let _ = take_u16_le(payload, &mut cursor)?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if has_price {
+            feeds.push(feed_id);
+        }
+    }
+
+    (cursor == payload.len()).then_some((timestamp_us, feeds))
+}
+
+fn take_u8(bytes: &[u8], cursor: &mut usize) -> Option<u8> {
+    let v = *bytes.get(*cursor)?;
+    *cursor += 1;
+    Some(v)
+}
+
+fn take_u16_le(bytes: &[u8], cursor: &mut usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(*cursor..*cursor + 2)?.try_into().ok()?;
+    *cursor += 2;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn take_u32_le(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(*cursor..*cursor + 4)?.try_into().ok()?;
+    *cursor += 4;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn take_u64_le(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(*cursor..*cursor + 8)?.try_into().ok()?;
+    *cursor += 8;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn take_i64_le(bytes: &[u8], cursor: &mut usize) -> Option<i64> {
+    let slice: [u8; 8] = bytes.get(*cursor..*cursor + 8)?.try_into().ok()?;
+    *cursor += 8;
+    Some(i64::from_le_bytes(slice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_official_pyth_lazer_solana_message() {
+        let hex_msg =
+            "b9011a82c7887f3aaa5845b20d6bf5ca6609953b57650fa4579a4b4d34a4980ba608a9f76a825a446\
+            f3d6c1fd9daca1c5e3fc46980f14ef89c1a886c6e9e5c510872d30f80efc1f480c5615af3fb673d422\
+            87e993da9fbc3506b6e41dfa32950820c2e6c620075d3c7934077d115064b06000301010000000d009\
+            032fc171b060000014e3a0cff1a06000002bcda8a211b06000003120004f8ff05fc0b7159000000000\
+            600070008000900000aa06616362e0600000b804f93312e0600000c014077d115064b0600";
+        let raw = decode_hex_vec(hex_msg).unwrap();
+        let b64 = BASE64.encode(&raw);
+        let frame = json!({
+            "type": "streamUpdated",
+            "subscriptionId": 1,
+            "solana": { "encoding": "base64", "data": b64 },
+        })
+        .to_string();
+
+        let pyth = Pyth {
+            feeds: HashMap::from([(1u32, 0usize)]),
+        };
+        let mut obs = Observations {
+            items: Vec::new(),
+            invalid: 0,
+        };
+        pyth.decode(frame.as_bytes(), &mut obs).unwrap();
+        assert_eq!(obs.items.len(), 1);
+        assert_eq!(obs.items[0].0, 0);
+        match &obs.items[0].1 {
+            Observation::Pyth {
+                timestamp_ns,
+                message,
+            } => {
+                assert_eq!(*timestamp_ns, 1_771_339_368_200_000_000);
+                assert_eq!(message.as_slice(), raw.as_slice());
+            }
+            _ => panic!("expected Pyth observation"),
+        }
+    }
+
+    #[test]
+    fn chunks_large_catalog_subscriptions_to_fit_solana_tx() {
+        let upstream = Arc::new(Upstream {
+            urls: vec!["wss://example.com".into()],
+            auth: "Bearer x".into(),
+        });
+        let ids: Vec<u32> = (1..=30).collect();
+        let mut accounts = Vec::new();
+        let sub = Subscription::pyth(
+            upstream,
+            "fixed_rate@200ms",
+            ids,
+            MAX_FEEDS_PER_SUBSCRIPTION,
+            true,
+            &mut accounts,
+        )
+        .unwrap();
+        assert_eq!(sub.requests.len(), 3); // 12 + 12 + 6
+        assert_eq!(accounts.len(), 30);
+    }
 }

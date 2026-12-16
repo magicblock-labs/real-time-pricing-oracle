@@ -1,17 +1,16 @@
-FROM rust:latest AS builder
+FROM rust:1.98.1-slim-bookworm AS builder
 WORKDIR /app
+COPY Cargo.toml Cargo.lock rust-toolchain.toml pyth_lazer_list.json ./
 COPY src ./src
-COPY Cargo.toml Cargo.lock pyth_lazer_list.json ./
 RUN cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY --from=builder /app/target/release/ephemeral-pricing-oracle /usr/local/bin
+COPY --from=builder /app/target/release/ephemeral-pricing-oracle /usr/local/bin/
 
-# Start the application
 CMD ["/usr/local/bin/ephemeral-pricing-oracle"]
