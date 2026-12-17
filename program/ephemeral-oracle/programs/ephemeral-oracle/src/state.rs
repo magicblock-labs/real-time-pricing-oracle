@@ -128,7 +128,7 @@ pub(crate) fn apply_verified_update<'info>(
 
     let stored_decimals = feed.price_message.exponent;
     let (source_decimals, decimals) = match source.scale {
-        SourceScale::Pyth(decimals) => (decimals, stored_decimals),
+        SourceScale::Pyth(decimals) => (decimals, decimals),
         // The legacy Stork writer already emitted 12-decimal prices for these
         // accounts. Ordinary SOL/USD prices do not fit in an i64 at scale 18.
         SourceScale::Stork if stored_decimals == 18 => (18, 12),
