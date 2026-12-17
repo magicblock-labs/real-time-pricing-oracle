@@ -1,0 +1,9 @@
+[package]
+name = "ephemeral-oracle-client"
+version = "0.1.0"
+description = "Dependency-free reader for MagicBlock ephemeral oracle price feeds"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/magicblock-labs/real-time-pricing-oracle"
+keywords = ["solana", "oracle", "magicblock", "price-feed"]
+categories = ["no-std"]
