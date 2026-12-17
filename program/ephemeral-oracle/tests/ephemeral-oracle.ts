@@ -26,7 +26,7 @@ const STORK_EVM_PUBKEY = keccak_256(secp256k1.getPublicKey(STORK_PRIV, false).sl
 function encodePythPayload(
   timestampUs: bigint,
   channelId: number,
-  feeds: { feedId: number; price: bigint; sourceUs?: bigint }[]
+  feeds: { feedId: number; price: bigint; exponent?: number; sourceUs?: bigint }[]
 ): Buffer {
   const parts: Buffer[] = [];
   const header = Buffer.alloc(14);
@@ -42,7 +42,7 @@ function encodePythPayload(
     row.writeUInt8(0, 5); // PriceFeedProperty::Price
     row.writeBigInt64LE(feed.price, 6);
     row.writeUInt8(4, 14); // Exponent
-    row.writeInt16LE(-8, 15);
+    row.writeInt16LE(feed.exponent ?? -8, 15);
     row.writeUInt8(12, 17); // FeedUpdateTimestamp
     row.writeUInt8(1, 18); // Present timestamp
     row.writeBigUInt64LE(feed.sourceUs ?? timestampUs, 19);
@@ -262,6 +262,20 @@ describe("ephemeral-oracle", () => {
     assert.ok(btcAfterWrite);
     assert.equal(btcAfterWrite.data.length, 144);
     assert.equal(btcAfterWrite.data.readBigInt64LE(PUBLISH_TIME_MS_OFFSET), nowMs);
+
+    // Adopting Pyth's signed exponent avoids underflowing sub-1e-8 feeds stored with exponent 8.
+    const adoptedMs = nowMs + 10n;
+    const msgAdoptedExp = signPythMessage(
+      encodePythPayload(adoptedMs * 1_000n, 2, [{ feedId: 1, price: 214n, exponent: -12 }]),
+      PYTH_ACTIVE_PRIV
+    );
+    await sendPythBatch(msgAdoptedExp, [{ pubkey: pythBtcFeed, feedId: 1, bump: pythBtcBump }]);
+    const btcAdopted = program.coder.accounts.decode(
+      "priceUpdateV3",
+      (await provider.connection.getAccountInfo(pythBtcFeed, "confirmed"))!.data
+    );
+    assert.equal(btcAdopted.priceMessage.price.toString(), "214");
+    assert.equal(btcAdopted.priceMessage.exponent, 12);
 
     // Consumer `sample()` (`PriceUpdateV2::try_deserialize_unchecked`) works on 134B feed.
     await program.methods.sample().accounts({ priceUpdate: pythSolFeed }).rpc({ preflightCommitment: "confirmed", commitment: "confirmed" });
