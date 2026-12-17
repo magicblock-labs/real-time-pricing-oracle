@@ -864,7 +864,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "wincode 0.6.3",
+ "wincode",
 ]
 
 [[package]]
