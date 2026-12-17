@@ -20,7 +20,7 @@ use tokio::{
     sync::Mutex,
     time::{self, MissedTickBehavior},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     feed::{Feed, Observation, Provider},
@@ -182,12 +182,12 @@ impl<'a> Lane<'a> {
                 .collect();
             let accounts = match rpc.get_multiple_accounts(&keys).await {
                 Ok(accounts) if accounts.len() == keys.len() => accounts,
-                Ok(_) => {
-                    warn!("Incomplete feed account response");
+                Ok(accounts) => {
+                    warn!(provider = ?self.provider, expected = keys.len(), received = accounts.len(), "Unexpected feed account response length");
                     continue;
                 }
                 Err(error) => {
-                    warn!(%error, "Could not check oracle feed accounts");
+                    warn!(provider = ?self.provider, feeds = keys.len(), %error, "Could not check oracle feed accounts");
                     continue;
                 }
             };
@@ -199,7 +199,11 @@ impl<'a> Lane<'a> {
                         && account.data.starts_with(&FEED_DISCRIMINATOR)
                 });
                 if ready != entry.ready {
-                    info!(feed = %entry.feed.symbol, ready, "Oracle feed availability changed");
+                    if ready {
+                        info!(feed = %entry.feed.symbol, ready, "Oracle feed availability changed");
+                    } else {
+                        warn!(provider = ?self.provider, feed = %entry.feed.symbol, account = %entry.feed.address, "Oracle feed account became unavailable");
+                    }
                     entry.ready = ready;
                 }
             }
@@ -294,7 +298,7 @@ impl Publisher<'_> {
             if Instant::now() >= next_report {
                 let TransactionWindow { executed, failed } = mem::take(&mut window);
                 let disabled = lane.feeds.iter().filter(|entry| !entry.ready).count();
-                info!(
+                debug!(
                     ?provider,
                     submitted = executed + failed,
                     executed,

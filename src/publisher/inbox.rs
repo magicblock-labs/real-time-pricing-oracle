@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{feed::Observation, wire::MAX_FUTURE_DRIFT_SECS};
 
@@ -132,7 +132,7 @@ impl Latest {
         let last_received_ms = inbox.last_received.map(|at| at.elapsed().as_millis());
         let last_new_ms = inbox.last_new.map(|at| at.elapsed().as_millis());
         drop(inbox);
-        tracing::info!(
+        debug!(
             coalesced,
             ?last_received_ms,
             ?last_new_ms,

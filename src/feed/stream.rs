@@ -22,7 +22,13 @@ impl Subscription {
         loop {
             for url in &self.upstream.urls {
                 if let Err(error) = self.run_websocket(latest, &tls, url).await {
-                    warn!(%error, feeds = self.source.len(), "Feed connection lost; trying next endpoint");
+                    warn!(
+                        host = Url::parse(url).ok().as_ref().and_then(Url::host_str),
+                        period_ms = self.period.as_millis(),
+                        feeds = self.source.len(),
+                        %error,
+                        "Oracle feed connection failed; retrying"
+                    );
                 }
             }
             time::sleep(Duration::from_secs(3)).await;
