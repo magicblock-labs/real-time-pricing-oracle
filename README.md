@@ -1,25 +1,61 @@
 # Real-time Pricing Oracle
 
-This repository contains a Solana program designed to inject price feeds into ephemeral rollups. It includes a chain pusher that subscribes to and posts price updates on-chain, as well as an example of how to consume price data in a Solana program.
+The oracle publishes [Pyth Lazer](https://docs.pyth.network/lazer) and
+[Stork](https://www.stork.network/) prices to feed accounts in an Ephemeral Rollup
+(ER). The Solana program manages the feed accounts; the publisher reads the
+upstream WebSockets and writes price updates to an MBV V2 validator.
 
-Currently supports:
-- [Pyth Lazer](https://docs.pyth.network/lazer)
-- [Stork price feeds](https://www.stork.network/)
+## Running the publisher
 
+Use one publisher per ER target. Upgrade the oracle program under its existing
+program ID on the base chain first, then make sure the target ER is running that
+revision. If the ER preloads the program from a local binary, update that copy
+too.
 
-## Overview
+Stop the old publisher before starting the new one. The upgraded program
+removes legacy unsigned writes and requires cryptographically verified
+`update_pyth_feeds` (Pyth Lazer Ed25519) or `update_stork_feeds` (Stork
+secp256k1) transactions. Existing 134-byte feeds continue receiving price
+updates in bytes `0..133` immediately; to enable trailing millisecond
+timestamps (`publish_time_ms` at bytes `133..141`) on a legacy 134-byte feed,
+undelegate it on L1, call `resize_price_feed` (expanding 134 -> 144 bytes
+in-place at the same PDA), and re-delegate it via `delegate_price_feed`.
 
-The project is structured as follows:
-
-- Solana Program: A program that allow to create and update price feeds in the ephemeral rollups.
-- Chain Pusher: A component that subscribes to price updates from a price feed and posts these updates on-chain.
-- Example Consumer: An example demonstrating how to consume and utilize the price data within a Solana program.
-
-## Running the chain pusher
+Set `ORACLE_PRIVATE_KEY` and `ORACLE_AUTH_HEADER` in the process environment, then
+point the publisher at the target validator's RPC:
 
 ```bash
-cargo run -- --auth-header "Bearer <your_auth_token>" --ws-urls "ws_url1,ws_url2" --cluster "https://devnet.magicblock.app"
+cargo run --release -- --ws-urls "ws_url1,ws_url2" --cluster "$ER_RPC_URL" --catalog
 ```
+
+`--catalog` subscribes to the checked-in Pyth feeds at their configured cadences
+(chunked only when a channel exceeds `ORACLE_BATCH_SIZE`).
+To publish a subset, use `--price-feeds BTCUSD,SOLUSD` instead; this defaults to
+the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints. To
+include Stork in the same publisher, set `ORACLE_STORK_WS_URLS`,
+`ORACLE_STORK_AUTH_HEADER`, and `ORACLE_STORK_PRICE_FEEDS`.
+
+Each flush drains pending observations sequentially without waiting for a full
+batch. The flush interval is normally 50 ms, 200 ms for a target with only
+200 ms Pyth subscriptions, and 1 ms if a 1 ms Pyth subscription is configured.
+The publisher keeps only the newest pending observation per feed while a
+transaction is in flight. On MBV V2 a successful send already reports execution;
+the publisher looks up signature status (bounded to 90 s) only if the send
+outcome is uncertain. Keep the publisher pointed at one leader RPC so those
+lookups refer to the same ER. After an idle WebSocket read times out, the
+publisher reconnects rather than reusing a socket that may have a partially read
+message.
+
+If a batch fails because a feed account is unavailable (for example, while a
+legacy feed is briefly undelegated for `resize_price_feed`), the publisher
+temporarily skips that feed, retries the remaining observations, and re-probes
+disabled feeds every 30 s so recovered feeds resume automatically without
+restarting. It also retries with a fresh blockhash when the original
+transaction is known not to have landed and cannot still execute.
+
+`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 127).
+`ORACLE_COMPUTE_UNITS` sets the compute limit per transaction (default 1,000,000).
+Validate those limits on a disposable V2 validator before switching a target.
 
 ## Consuming price data in a Solana program
 
