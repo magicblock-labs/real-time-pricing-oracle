@@ -1,0 +1,49 @@
+name: Propose Program Upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: Target cluster
+        type: choice
+        options: [devnet, mainnet]
+        default: devnet
+      ref:
+        description: Commit SHA, release tag, or branch of the program to propose. Defaults to the ref the workflow runs on.
+        default: ""
+      proposal_name:
+        description: Squads proposal memo
+        default: Upgrade ephemeral oracle program
+      dry_run:
+        description: Build, upload and simulate only; close the buffer without proposing
+        type: boolean
+        default: false
+
+concurrency: program-upgrade-${{ inputs.cluster }}
+
+permissions:
+  contents: read
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.cluster }}-program-upgrade
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: magicblock-labs/.github/actions/squads-program-upgrade@7a5f7a9846dbb925d61fe4c3f37fc1304f98e3cd
+        with:
+          rpc-url: ${{ secrets.RPC_URL }}
+          proposer-keypair: ${{ secrets.SQUADS_PROPOSER_KEYPAIR }}
+          multisig: ${{ vars.SQUADS_MULTISIG_PDA }}
+          program-id: PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd
+          library-name: ephemeral_oracle
+          mount-path: program/ephemeral-oracle
+          arch: v3
+          solana-version: v4.4.2
+          proposal-name: ${{ inputs.proposal_name }}
+          dry-run: ${{ inputs.dry_run }}
