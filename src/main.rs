@@ -20,6 +20,7 @@ use solana_signer::Signer;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tracing::{info, info_span, warn, Instrument};
+use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 use url::Url;
 
 use args::Args;
@@ -30,12 +31,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
     dotenvy::dotenv().ok();
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .try_from_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
     let args = Args::parse();
     let payer = Keypair::try_from_base58_string(&args.private_key)
         .map_err(|_| "invalid ORACLE_PRIVATE_KEY")?;

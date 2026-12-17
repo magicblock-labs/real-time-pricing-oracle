@@ -1,8 +1,14 @@
-use std::env;
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
 
-use crate::{feed::Provider, Result};
+use crate::{
+    feed::{Channel, Provider},
+    Result,
+};
 
 #[derive(Parser)]
 pub struct Args {
@@ -23,15 +29,15 @@ pub struct Args {
     pub cluster: String,
     /// Comma-separated feed names when not using --catalog (defaults to SOLUSD).
     #[arg(long, conflicts_with = "catalog", value_delimiter = ',')]
-    pub price_feeds: Vec<String>,
+    price_feeds: Vec<String>,
     #[arg(long, conflicts_with = "catalog")]
     channel: Option<String>,
     /// Provider for the primary subscription (defaults to Pyth).
     #[arg(long, value_enum, conflicts_with = "catalog", default_value = "pyth")]
-    pub provider: Provider,
-    /// Publish the checked-in Pyth catalog, grouped by its upstream channels.
-    #[arg(long)]
-    pub catalog: bool,
+    provider: Provider,
+    /// Publish the built-in Pyth catalog or load one from PATH.
+    #[arg(long, value_name = "PATH")]
+    catalog: Option<Option<PathBuf>>,
     #[arg(long, env = "ORACLE_STORK_WS_URLS", value_delimiter = ',')]
     stork_ws_urls: Vec<String>,
     #[arg(long, env = "ORACLE_STORK_AUTH_HEADER", hide_env_values = true)]
@@ -53,6 +59,15 @@ pub struct Args {
         value_parser = clap::value_parser!(u32).range(1..=1_400_000)
     )]
     pub compute_units: u32,
+}
+
+pub enum PrimaryFeeds<'a> {
+    Catalog(Option<&'a Path>),
+    Pyth {
+        channel: Channel,
+        names: Vec<String>,
+    },
+    Stork(Vec<String>),
 }
 
 pub struct StorkConfig {
@@ -95,32 +110,32 @@ impl Args {
             .unwrap_or_default()
     }
 
-    pub fn price_feeds(&self) -> Vec<String> {
-        let feeds = clean_list(self.price_feeds.iter().map(String::as_str));
-        if !feeds.is_empty() {
-            return feeds;
+    pub fn primary_feeds(&self) -> Result<PrimaryFeeds<'_>> {
+        if let Some(path) = &self.catalog {
+            return Ok(PrimaryFeeds::Catalog(path.as_deref()));
         }
-        env::var("ORACLE_PRICE_FEEDS")
-            .ok()
-            .as_deref()
-            .map(|feeds| clean_list(feeds.split(',')))
-            .unwrap_or_default()
-    }
 
-    pub fn channel(&self) -> Result<Option<String>> {
-        let channel = self
-            .channel
-            .clone()
-            .or_else(|| env::var("ORACLE_CHANNEL").ok());
-        let Some(channel) = channel.filter(|value| !value.trim().is_empty()) else {
-            return Ok(None);
-        };
-        let channel = channel.trim().to_ascii_lowercase();
-        match channel.as_str() {
-            "real_time" | "fixed_rate@1ms" | "fixed_rate@50ms" | "fixed_rate@200ms" => {
-                Ok(Some(channel))
+        let mut names = clean_list(self.price_feeds.iter().map(String::as_str));
+        if names.is_empty() {
+            names = clean_list(
+                env::var("ORACLE_PRICE_FEEDS")
+                    .unwrap_or_default()
+                    .split(','),
+            );
+        }
+        if names.is_empty() {
+            names.push("SOLUSD".to_owned());
+        }
+
+        match self.provider {
+            Provider::Pyth => {
+                let channel = match &self.channel {
+                    Some(channel) => Channel::from_config(channel),
+                    None => Channel::from_config(&env::var("ORACLE_CHANNEL").unwrap_or_default()),
+                }?;
+                Ok(PrimaryFeeds::Pyth { channel, names })
             }
-            _ => Err(format!("invalid oracle channel: {channel}").into()),
+            Provider::Stork => Ok(PrimaryFeeds::Stork(names)),
         }
     }
 
@@ -161,7 +176,7 @@ fn clean_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn base_args<'a>(extra: &[&'a str]) -> Args {
+    fn base_args(extra: &[&str]) -> Args {
         let mut argv = vec![
             "ephemeral-pricing-oracle",
             "--private-key",
