@@ -5,7 +5,7 @@ use ephemeral_rollups_sdk::{
     ephem::commit_and_undelegate_accounts,
 };
 
-use crate::{ensure_oracle, state::SEED_PREFIX};
+use crate::{ensure_oracle, wire::SEED_PREFIX};
 
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String)]

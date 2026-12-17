@@ -9,8 +9,6 @@ use super::{
 };
 use crate::Result;
 
-const STORK_QUANTIZATION_DIVISOR: i128 = 1_000_000;
-
 pub(super) struct Stork {
     feeds: HashMap<String, usize>,
 }
@@ -61,9 +59,8 @@ impl Subscription {
 
 fn parse_signed_price(feed: &StorkPrice<'_>) -> Option<StorkSignedPrice> {
     let signed = feed.stork_signed_price.as_ref()?;
-    let timestamp_ns = signed.timestamped_signature.timestamp.or(feed.timestamp)?;
-    let quantized_value: i128 = signed.price.or(feed.price)?.parse().ok()?;
-    i64::try_from(quantized_value / STORK_QUANTIZATION_DIVISOR).ok()?;
+    let timestamp_ns = signed.timestamped_signature.timestamp?;
+    let quantized_value = signed.price?.parse().ok()?;
 
     let sig = &signed.timestamped_signature.signature;
     let r = decode_hex_array::<32>(sig.r)?;
@@ -115,8 +112,6 @@ struct StorkFrame<'a> {
 
 #[derive(Deserialize)]
 struct StorkPrice<'a> {
-    timestamp: Option<u64>,
-    price: Option<&'a str>,
     #[serde(borrow)]
     stork_signed_price: Option<StorkSignedPayload<'a>>,
 }

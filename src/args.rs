@@ -1,13 +1,10 @@
 use std::env;
 
-use clap::{
-    builder::{PossibleValuesParser, TypedValueParser},
-    Parser,
-};
+use clap::Parser;
 
-use crate::Result;
+use crate::{feed::Provider, Result};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 pub struct Args {
     #[arg(long, env = "ORACLE_PRIVATE_KEY", hide_env_values = true)]
     pub private_key: String,
@@ -25,26 +22,22 @@ pub struct Args {
     )]
     pub cluster: String,
     /// Comma-separated feed names when not using --catalog (defaults to SOLUSD).
-    #[arg(long, env = "ORACLE_PRICE_FEEDS", value_delimiter = ',')]
+    #[arg(long, conflicts_with = "catalog", value_delimiter = ',')]
     pub price_feeds: Vec<String>,
-    #[arg(
-        long,
-        env = "ORACLE_CHANNEL",
-        ignore_case = true,
-        value_parser = PossibleValuesParser::new([
-            "real_time", "fixed_rate@1ms", "fixed_rate@50ms", "fixed_rate@200ms",
-        ]).map(|value| value.to_ascii_lowercase())
-    )]
-    pub channel: Option<String>,
+    #[arg(long, conflicts_with = "catalog")]
+    channel: Option<String>,
+    /// Provider for the primary subscription (defaults to Pyth).
+    #[arg(long, value_enum, conflicts_with = "catalog", default_value = "pyth")]
+    pub provider: Provider,
     /// Publish the checked-in Pyth catalog, grouped by its upstream channels.
     #[arg(long)]
     pub catalog: bool,
     #[arg(long, env = "ORACLE_STORK_WS_URLS", value_delimiter = ',')]
-    pub stork_ws_urls: Vec<String>,
+    stork_ws_urls: Vec<String>,
     #[arg(long, env = "ORACLE_STORK_AUTH_HEADER", hide_env_values = true)]
-    pub stork_auth_header: Option<String>,
+    stork_auth_header: Option<String>,
     #[arg(long, env = "ORACLE_STORK_PRICE_FEEDS", value_delimiter = ',')]
-    pub stork_price_feeds: Vec<String>,
+    stork_price_feeds: Vec<String>,
     /// Maximum number of feeds per transaction.
     #[arg(
         long,
@@ -62,6 +55,12 @@ pub struct Args {
     pub compute_units: u32,
 }
 
+pub struct StorkConfig {
+    pub urls: Vec<String>,
+    pub auth: String,
+    pub feeds: Vec<String>,
+}
+
 impl Args {
     pub fn upstream_urls(&self) -> Vec<String> {
         self.resolve_upstream_urls(
@@ -71,12 +70,9 @@ impl Args {
     }
 
     fn resolve_upstream_urls(&self, env_urls: Option<&str>, env_url: Option<&str>) -> Vec<String> {
-        let cli_urls = clean_list(&self.ws_urls);
+        let cli_urls = clean_list(self.ws_urls.iter().map(String::as_str));
         if !cli_urls.is_empty() {
             return cli_urls;
-        }
-        if let Some(urls) = env_urls.map(split_csv).filter(|urls| !urls.is_empty()) {
-            return urls;
         }
         if let Some(url) = self
             .ws_url
@@ -86,6 +82,12 @@ impl Args {
         {
             return vec![url.to_owned()];
         }
+        if let Some(urls) = env_urls
+            .map(|urls| clean_list(urls.split(',')))
+            .filter(|urls| !urls.is_empty())
+        {
+            return urls;
+        }
         env_url
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -93,46 +95,63 @@ impl Args {
             .unwrap_or_default()
     }
 
-    pub fn cleaned_price_feeds(&self) -> Vec<String> {
-        clean_list(&self.price_feeds)
+    pub fn price_feeds(&self) -> Vec<String> {
+        let feeds = clean_list(self.price_feeds.iter().map(String::as_str));
+        if !feeds.is_empty() {
+            return feeds;
+        }
+        env::var("ORACLE_PRICE_FEEDS")
+            .ok()
+            .as_deref()
+            .map(|feeds| clean_list(feeds.split(',')))
+            .unwrap_or_default()
     }
 
-    pub fn stork_config(&self) -> Result<Option<(Vec<String>, String, Vec<String>)>> {
-        let urls = clean_list(&self.stork_ws_urls);
+    pub fn channel(&self) -> Result<Option<String>> {
+        let channel = self
+            .channel
+            .clone()
+            .or_else(|| env::var("ORACLE_CHANNEL").ok());
+        let Some(channel) = channel.filter(|value| !value.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let channel = channel.trim().to_ascii_lowercase();
+        match channel.as_str() {
+            "real_time" | "fixed_rate@1ms" | "fixed_rate@50ms" | "fixed_rate@200ms" => {
+                Ok(Some(channel))
+            }
+            _ => Err(format!("invalid oracle channel: {channel}").into()),
+        }
+    }
+
+    pub fn stork_config(&self) -> Result<Option<StorkConfig>> {
+        let urls = clean_list(self.stork_ws_urls.iter().map(String::as_str));
+        let feeds = clean_list(self.stork_price_feeds.iter().map(String::as_str));
         let auth = self
             .stork_auth_header
             .as_deref()
             .map(str::trim)
-            .filter(|auth| !auth.is_empty())
-            .map(str::to_owned);
-        let feeds = clean_list(&self.stork_price_feeds);
-
-        if urls.is_empty() && auth.is_none() && feeds.is_empty() {
+            .filter(|auth| !auth.is_empty());
+        if urls.is_empty() && feeds.is_empty() && auth.is_none() {
             return Ok(None);
         }
-        if urls.is_empty() || auth.is_none() || feeds.is_empty() {
+        let Some(auth) = auth.filter(|_| !urls.is_empty() && !feeds.is_empty()) else {
             return Err(
                 "stork requires ORACLE_STORK_WS_URLS, ORACLE_STORK_AUTH_HEADER, and ORACLE_STORK_PRICE_FEEDS"
                     .into(),
             );
-        }
-        Ok(Some((urls, auth.unwrap(), feeds)))
+        };
+        Ok(Some(StorkConfig {
+            urls,
+            auth: auth.to_owned(),
+            feeds,
+        }))
     }
 }
 
-fn split_csv(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn clean_list(items: &[String]) -> Vec<String> {
+fn clean_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
     items
-        .iter()
-        .map(|item| item.trim())
+        .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
@@ -154,20 +173,27 @@ mod tests {
         Args::try_parse_from(argv).expect("args should parse")
     }
 
+    /// Checks that catalog mode cannot silently override explicit subset flags.
     #[test]
-    fn catalog_coexists_with_price_feeds_and_channel() {
-        let args = base_args(&[
+    fn catalog_rejects_explicit_subset_options() {
+        let common = [
+            "publisher",
+            "--private-key",
+            "dummy",
+            "--auth-header",
+            "Bearer token",
             "--catalog",
-            "--price-feeds",
-            "SOLUSD,BTCUSD",
-            "--channel",
-            "fixed_rate@50ms",
-        ]);
-        assert!(args.catalog);
-        assert_eq!(args.cleaned_price_feeds(), vec!["SOLUSD", "BTCUSD"]);
-        assert_eq!(args.channel.as_deref(), Some("fixed_rate@50ms"));
+        ];
+        assert!(Args::try_parse_from(common).is_ok());
+        for (flag, value) in [
+            ("--price-feeds", "SOLUSD"),
+            ("--channel", "fixed_rate@50ms"),
+        ] {
+            assert!(Args::try_parse_from(common.into_iter().chain([flag, value])).is_err());
+        }
     }
 
+    /// Checks that empty URL-list entries do not suppress a usable fallback.
     #[test]
     fn empty_ws_urls_falls_back_to_single_url_and_drops_trailing_commas() {
         let args = base_args(&[]);
@@ -182,6 +208,7 @@ mod tests {
         assert!(args.resolve_upstream_urls(Some(""), Some("  ")).is_empty());
     }
 
+    /// Checks that the optional Stork subscription is either absent or complete.
     #[test]
     fn stork_config_requires_all_or_none() {
         let empty = base_args(&[]);
@@ -198,7 +225,7 @@ mod tests {
             "--stork-price-feeds",
             "SOLUSD, BTCUSD,",
         ]);
-        let (urls, auth, feeds) = complete.stork_config().unwrap().unwrap();
+        let StorkConfig { urls, auth, feeds } = complete.stork_config().unwrap().unwrap();
         assert_eq!(urls, vec!["wss://stork.example"]);
         assert_eq!(auth, "Basic abc");
         assert_eq!(feeds, vec!["SOLUSD", "BTCUSD"]);

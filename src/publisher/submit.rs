@@ -4,12 +4,16 @@ use solana_commitment_config::CommitmentConfig;
 use solana_hash::Hash;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{
-    client_error::ErrorKind as ClientErrorKind, config::RpcSendTransactionConfig, request::RpcError,
+    client_error::{ErrorKind, TransactionError},
+    config::RpcSendTransactionConfig,
+    request::RpcError,
 };
 use solana_signature::Signature;
 use solana_transaction::Transaction;
-use tokio::time;
+use tokio::{sync::Mutex, time};
 use tracing::warn;
+
+use crate::wire::PRICE_OUT_OF_RANGE_ERROR;
 
 const SEND_TRANSACTION_PREFLIGHT_FAILURE: i64 = -32002;
 const TRANSACTION_REJECTED: i64 = -32003;
@@ -19,14 +23,18 @@ const MAX_RESOLVE_DURATION: Duration = Duration::from_secs(90);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Succeeded,
+    PriceOutOfRange,
     Rejected,
-    InvalidBlockhash,
+    FeedUnavailable,
+    Expired,
+    Uncertain,
 }
 
-pub(super) async fn send(rpc: &RpcClient, transaction: &Transaction, count: usize) -> Outcome {
+pub(super) async fn send(rpc: &RpcClient, gate: &Mutex<()>, transaction: &Transaction) -> Outcome {
     let signature = transaction.signatures[0];
-    let error = match rpc
-        .send_transaction_with_config(
+    let response = {
+        let _guard = gate.lock().await;
+        rpc.send_transaction_with_config(
             transaction,
             RpcSendTransactionConfig {
                 skip_preflight: false,
@@ -35,42 +43,90 @@ pub(super) async fn send(rpc: &RpcClient, transaction: &Transaction, count: usiz
             },
         )
         .await
-    {
+    };
+    let error = match response {
         Ok(_) => return Outcome::Succeeded,
         Err(error) => error,
     };
-    warn!(%error, %signature, feeds = count, "Oracle send failed");
-    if let ClientErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) =
-        error.kind()
-    {
-        if let Some(outcome) = classify_rpc_error(*code, message) {
-            return outcome;
+    let outcome = classify_send_error(error.kind());
+    // The lane reports the offending feed after isolating it, not on every split.
+    if outcome != Some(Outcome::PriceOutOfRange) {
+        warn!(%error, %signature, "Oracle send failed");
+    }
+    if let Some(outcome) = outcome {
+        return outcome;
+    }
+
+    let resolution = resolve_send(rpc, signature, transaction.message.recent_blockhash);
+    match time::timeout(MAX_RESOLVE_DURATION, resolution).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            warn!(%signature, "Oracle transaction outcome remains unknown");
+            Outcome::Uncertain
         }
     }
-    resolve_send(rpc, signature, transaction.message.recent_blockhash).await
 }
 
-fn classify_rpc_error(code: i64, message: &str) -> Option<Outcome> {
-    let lower = message.to_ascii_lowercase();
-    match code {
-        SEND_TRANSACTION_PREFLIGHT_FAILURE | TRANSACTION_REJECTED
-            if lower.contains("blockhash not found") =>
-        {
-            Some(Outcome::InvalidBlockhash)
-        }
-        SEND_TRANSACTION_PREFLIGHT_FAILURE | TRANSACTION_REJECTED | INVALID_PARAMS
-            if !lower.contains("already been processed") =>
-        {
-            Some(Outcome::Rejected)
+fn classify_send_error(error: &ErrorKind) -> Option<Outcome> {
+    if let Some(error) = error.get_transaction_error() {
+        return classify_transaction_error(error);
+    }
+    match error {
+        ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) => {
+            classify_rpc_error(*code, message)
         }
         _ => None,
     }
 }
 
+fn classify_transaction_error(error: TransactionError) -> Option<Outcome> {
+    match error {
+        TransactionError::BlockhashNotFound => Some(Outcome::Expired),
+        TransactionError::AccountNotFound => Some(Outcome::FeedUnavailable),
+        TransactionError::AlreadyProcessed => None,
+        TransactionError::InstructionError(_, error) => {
+            Some(classify_instruction_message(&error.to_string()))
+        }
+        _ => Some(Outcome::Rejected),
+    }
+}
+
+fn classify_instruction_message(message: &str) -> Outcome {
+    let custom = message
+        .rsplit_once("custom program error: 0x")
+        .and_then(|(_, code)| u32::from_str_radix(code, 16).ok());
+    match custom {
+        Some(PRICE_OUT_OF_RANGE_ERROR) => Outcome::PriceOutOfRange,
+        // Anchor: discriminator mismatch, AccountOwnedByWrongProgram, AccountNotInitialized.
+        Some(3002 | 3007 | 3012) => Outcome::FeedUnavailable,
+        _ => Outcome::Rejected,
+    }
+}
+
+// MBV may only return error text, rather than the structured preflight data.
+fn classify_rpc_error(code: i64, message: &str) -> Option<Outcome> {
+    if !matches!(
+        code,
+        SEND_TRANSACTION_PREFLIGHT_FAILURE | TRANSACTION_REJECTED | INVALID_PARAMS
+    ) {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("already been processed") || lower.contains("alreadyprocessed") {
+        return None;
+    }
+    if lower.contains("blockhash not found") || lower.contains("blockhashnotfound") {
+        return Some(Outcome::Expired);
+    }
+    if lower.contains("account not found") || lower.contains("accountnotfound") {
+        return Some(Outcome::FeedUnavailable);
+    }
+    Some(classify_instruction_message(&lower))
+}
+
 async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outcome {
     let commitment = CommitmentConfig::confirmed();
-    let started = Instant::now();
-    let mut next_warning = started + Duration::from_secs(10);
+    let mut next_warning = Instant::now() + Duration::from_secs(10);
     let mut expired = false;
     loop {
         let status = rpc.get_signature_statuses(&[signature]).await;
@@ -80,29 +136,22 @@ async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outc
             .and_then(|response| response.value.first());
         match signature_status {
             Some(Some(status)) if status.satisfies_commitment(commitment) => {
-                return if status.err.is_none() {
-                    Outcome::Succeeded
-                } else {
-                    Outcome::Rejected
+                return match &status.err {
+                    Some(error) => classify_transaction_error(error.clone().into())
+                        .unwrap_or(Outcome::Rejected),
+                    None => Outcome::Succeeded,
                 };
             }
-            Some(None) if expired => return Outcome::InvalidBlockhash,
+            Some(None) if expired => return Outcome::Expired,
             Some(None) => {
-                let validity = rpc.is_blockhash_valid(&hash, commitment).await;
-                if let Ok(false) = validity {
+                if let Ok(false) = rpc.is_blockhash_valid(&hash, commitment).await {
+                    // Check the signature again after observing expiry: it could
+                    // have landed since the previous status check.
                     expired = true;
                     continue;
                 }
             }
             _ => {}
-        }
-        if started.elapsed() >= MAX_RESOLVE_DURATION {
-            warn!(
-                %signature,
-                elapsed_s = started.elapsed().as_secs(),
-                "Timed out resolving uncertain oracle transaction; refreshing blockhash"
-            );
-            return Outcome::InvalidBlockhash;
         }
         if Instant::now() >= next_warning {
             warn!(%signature, error = ?status.err(), "Waiting for an unresolved oracle transaction");
@@ -116,28 +165,32 @@ async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outc
 mod tests {
     use super::*;
 
+    /// Distinguishes retryable blockhash and account failures from execution rejection.
     #[test]
     fn classifies_preflight_and_rejection_errors() {
         assert_eq!(
             classify_rpc_error(-32002, "Transaction simulation failed: Blockhash not found"),
-            Some(Outcome::InvalidBlockhash)
+            Some(Outcome::Expired)
         );
         assert_eq!(
-            classify_rpc_error(-32003, "Transaction failed: blockhash not found"),
-            Some(Outcome::InvalidBlockhash)
+            classify_rpc_error(-32003, "transaction verification error: AccountNotFound"),
+            Some(Outcome::FeedUnavailable)
         );
         assert_eq!(
             classify_rpc_error(
                 -32002,
-                "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x1773"
+                "Transaction simulation failed: custom program error: 0x1771"
             ),
+            Some(Outcome::PriceOutOfRange)
+        );
+        assert_eq!(
+            classify_rpc_error(-32002, "custom program error: 0x1773"),
             Some(Outcome::Rejected)
         );
         assert_eq!(
             classify_rpc_error(-32602, "Invalid params: base64 decode failed"),
             Some(Outcome::Rejected)
         );
-        // Ambiguous outcomes must fall through to signature resolution.
         assert_eq!(
             classify_rpc_error(-32002, "This transaction has already been processed"),
             None

@@ -95,7 +95,7 @@ impl Subscription {
             match message {
                 Message::Text => {
                     match self.source.decode(&bytes, &mut observations) {
-                        Ok(()) => latest.record(&observations.items),
+                        Ok(()) => latest.record(observations.items.drain(..)),
                         Err(FrameError::Invalid) => observations.invalid += 1,
                         Err(FrameError::Rejected) => {
                             return Err("feed subscription rejected".into())
