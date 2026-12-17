@@ -3,6 +3,12 @@ mod feed;
 mod instructions;
 mod publisher;
 
+#[path = "../program/ephemeral-oracle/programs/ephemeral-oracle/src/wire.rs"]
+mod wire;
+
+use borsh::{BorshDeserialize as AnchorDeserialize, BorshSerialize as AnchorSerialize};
+use solana_pubkey::{pubkey, Pubkey};
+
 use std::{error::Error, sync::Arc, time::Duration};
 
 use clap::Parser;

@@ -1,34 +1,15 @@
 use anchor_lang::prelude::{borsh::BorshSchema, *};
-use pyth_solana_receiver_sdk::price_update::{PriceFeedMessage, PriceUpdateV2, VerificationLevel};
 
-use crate::{OracleError, ID};
+use crate::{
+    wire::{FEED_DISCRIMINATOR, MAX_FUTURE_DRIFT_SECS, SEED_PREFIX},
+    OracleError, ID,
+};
 
-pub(crate) const SEED_PREFIX: &[u8] = b"price_feed";
-pub(crate) const PYTH_PROVIDER_SEED: &[u8] = b"pyth-lazer";
-pub(crate) const STORK_PROVIDER_SEED: &[u8] = b"stork-oracle";
-pub(crate) const MAX_FUTURE_DRIFT_SECS: i64 = 60;
-pub(crate) const STORK_QUANTIZATION_DIVISOR: i128 = 1_000_000;
+use pyth_solana_receiver_sdk::price_update::{PriceFeedMessage, VerificationLevel};
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
-pub struct PythFeedTarget {
-    pub feed_id: u32,
-    pub bump: u8,
-}
-
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
-pub struct StorkFeedUpdate {
-    pub symbol: String,
-    pub bump: u8,
-    pub timestamp_ns: u64,
-    pub quantized_value: i128,
-    pub publisher_merkle_root: [u8; 32],
-    pub value_compute_alg_hash: [u8; 32],
-    pub r: [u8; 32],
-    pub s: [u8; 32],
-    pub v: u8,
-}
-
-#[account]
+/// The fixed receiver-compatible prefix shared by existing ER price feeds.
+/// The optional millisecond timestamp is stored after this serialized struct.
+#[account(discriminator = &FEED_DISCRIMINATOR)]
 #[derive(BorshSchema)]
 pub struct PriceUpdateV3 {
     pub write_authority: Pubkey,
@@ -38,17 +19,13 @@ pub struct PriceUpdateV3 {
 }
 
 impl PriceUpdateV3 {
-    pub const SPACE: usize = 8 + core::mem::size_of::<Self>();
+    pub const SPACE: usize = 144;
+    pub(crate) const LEGACY_SPACE: usize = 134;
+    // Includes the discriminator and the one-byte Full verification level.
     pub const PUBLISH_TIME_MS_OFFSET: usize = 133;
     pub const EXTENDED_LEN: usize = Self::PUBLISH_TIME_MS_OFFSET + core::mem::size_of::<i64>();
 
-    pub(crate) fn initialize(
-        &mut self,
-        authority: Pubkey,
-        feed_id: [u8; 32],
-        exponent: i32,
-        time: i64,
-    ) {
+    pub(crate) fn initialize(&mut self, authority: Pubkey, feed_id: [u8; 32], exponent: i32) {
         self.write_authority = authority;
         self.posted_slot = 0;
         self.verification_level = VerificationLevel::Full;
@@ -59,31 +36,25 @@ impl PriceUpdateV3 {
             price: 0,
             conf: 0,
             exponent,
-            prev_publish_time: time,
-            publish_time: time,
+            // An empty account must not look like a fresh, verified zero price.
+            prev_publish_time: 0,
+            publish_time: 0,
         };
     }
 
-    pub(crate) fn receiver_update(&self) -> PriceUpdateV2 {
-        PriceUpdateV2 {
-            write_authority: self.write_authority,
-            verification_level: self.verification_level,
-            price_message: self.price_message,
-            posted_slot: self.posted_slot,
-        }
-    }
-
-    pub(crate) fn apply(&mut self, slot: u64, publish_time: i64, price: i64) {
+    fn apply(&mut self, slot: u64, publish_time: i64, price: i64, exponent: i32) {
         self.posted_slot = slot;
         self.verification_level = VerificationLevel::Full;
         self.price_message = PriceFeedMessage {
             prev_publish_time: self.price_message.publish_time,
             price,
             publish_time,
+            exponent,
             ..self.price_message
         };
     }
 
+    /// Returns the subsecond watermark, if the feed has a populated trailer.
     pub fn read_publish_time_ms(data: &[u8]) -> Option<i64> {
         let slice: [u8; 8] = data
             .get(Self::PUBLISH_TIME_MS_OFFSET..Self::EXTENDED_LEN)?
@@ -112,33 +83,60 @@ pub(crate) fn verify_feed_pda(
     Ok(())
 }
 
+/// A provider value before conversion to the feed account's decimal scale.
+pub(crate) struct SourcePrice {
+    pub timestamp_ns: u64,
+    pub mantissa: i128,
+    pub scale: SourceScale,
+}
+
+pub(crate) enum SourceScale {
+    Pyth(i32),
+    Stork,
+}
+
 pub(crate) fn apply_verified_update<'info>(
     account: &'info AccountInfo<'info>,
     clock: &Clock,
-    timestamp_ns: u64,
-    price: i64,
+    source: SourcePrice,
 ) -> Result<()> {
-    let time_sec = (timestamp_ns / 1_000_000_000) as i64;
-    let time_ms = (timestamp_ns / 1_000_000) as i64;
-    require!(
-        time_sec <= clock.unix_timestamp.saturating_add(MAX_FUTURE_DRIFT_SECS),
-        OracleError::TimestampInFuture
-    );
+    require!(source.timestamp_ns != 0, OracleError::InvalidPayload);
+    let time_sec = (source.timestamp_ns / 1_000_000_000) as i64;
+    let time_ms = (source.timestamp_ns / 1_000_000) as i64;
+    let latest_allowed = clock
+        .unix_timestamp
+        .saturating_add(MAX_FUTURE_DRIFT_SECS as i64);
+    require!(time_sec <= latest_allowed, OracleError::TimestampInFuture);
 
     let mut feed = Account::<PriceUpdateV3>::try_from(account)?;
-    let data_len = {
+    let (data_len, previous_ms) = {
         let data = account.try_borrow_data()?;
-        let should_apply = match PriceUpdateV3::read_publish_time_ms(&data) {
-            Some(prev_ms) => time_ms > prev_ms,
-            None => feed.posted_slot == 0 || time_sec >= feed.price_message.publish_time,
-        };
-        if !should_apply {
-            return Ok(());
-        }
-        data.len()
+        (data.len(), PriceUpdateV3::read_publish_time_ms(&data))
     };
+    let stale = match previous_ms {
+        Some(previous_ms) => time_ms <= previous_ms,
+        None => {
+            // Second-precision feeds accept same-second updates. An unsigned
+            // watermark beyond the allowed window must not block signed writes.
+            let previous_sec = feed.price_message.publish_time;
+            feed.posted_slot != 0 && previous_sec <= latest_allowed && time_sec < previous_sec
+        }
+    };
+    if stale {
+        return Ok(());
+    }
 
-    feed.apply(clock.slot, time_sec, price);
+    let stored_decimals = feed.price_message.exponent;
+    let (source_decimals, decimals) = match source.scale {
+        SourceScale::Pyth(decimals) => (decimals, stored_decimals),
+        // The legacy Stork writer already emitted 12-decimal prices for these
+        // accounts. Ordinary SOL/USD prices do not fit in an i64 at scale 18.
+        SourceScale::Stork if stored_decimals == 18 => (18, 12),
+        SourceScale::Stork => (18, stored_decimals),
+    };
+    let price = scale_price(source.mantissa, source_decimals, decimals)
+        .ok_or_else(|| error!(OracleError::PriceOutOfRange))?;
+    feed.apply(clock.slot, time_sec, price, decimals);
     feed.exit(&ID)?;
 
     if data_len >= PriceUpdateV3::EXTENDED_LEN {
@@ -147,6 +145,21 @@ pub(crate) fn apply_verified_update<'info>(
             .copy_from_slice(&time_ms.to_le_bytes());
     }
     Ok(())
+}
+
+fn scale_price(mantissa: i128, from: i32, to: i32) -> Option<i64> {
+    let shift = to.checked_sub(from)?;
+    let factor = 10i128.checked_pow(shift.unsigned_abs())?;
+    let scaled = if shift < 0 {
+        mantissa / factor
+    } else {
+        mantissa.checked_mul(factor)?
+    };
+    if scaled == 0 && mantissa != 0 {
+        // Rounding away a nonzero observation would publish a false zero.
+        return None;
+    }
+    i64::try_from(scaled).ok()
 }
 
 pub(crate) fn format_u32(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {

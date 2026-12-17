@@ -7,19 +7,17 @@ upstream WebSockets and writes price updates to an MBV V2 validator.
 
 ## Running the publisher
 
-Use one publisher per ER target. Upgrade the oracle program under its existing
-program ID on the base chain first, then make sure the target ER is running that
-revision. If the ER preloads the program from a local binary, update that copy
-too.
+The program and publisher must be upgraded together. The new program only
+accepts signed price updates, and the new publisher requires the new
+instructions.
 
-Stop the old publisher before starting the new one. The upgraded program
-removes legacy unsigned writes and requires cryptographically verified
-`update_pyth_feeds` (Pyth Lazer Ed25519) or `update_stork_feeds` (Stork
-secp256k1) transactions. Existing 134-byte feeds continue receiving price
-updates in bytes `0..133` immediately; to enable trailing millisecond
-timestamps (`publish_time_ms` at bytes `133..141`) on a legacy 134-byte feed,
-undelegate it on L1, call `resize_price_feed` (expanding 134 -> 144 bytes
-in-place at the same PDA), and re-delegate it via `delegate_price_feed`.
+Stop the old publisher before the upgraded program becomes active on its ER.
+Confirm the ER is running the new revision (including any preloaded binary),
+then start one signed publisher and read back an advancing feed with the
+expected price and source time.
+
+Existing 134-byte feeds can receive signed updates in place. No undelegation
+or resize is required for the cutover.
 
 Set `ORACLE_PRIVATE_KEY` and `ORACLE_AUTH_HEADER` in the process environment, then
 point the publisher at the target validator's RPC:
@@ -31,50 +29,51 @@ cargo run --release -- --ws-urls "ws_url1,ws_url2" --cluster "$ER_RPC_URL" --cat
 `--catalog` subscribes to the checked-in Pyth feeds at their configured cadences
 (chunked only when a channel exceeds `ORACLE_BATCH_SIZE`).
 To publish a subset, use `--price-feeds BTCUSD,SOLUSD` instead; this defaults to
-the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints. To
-include Stork in the same publisher, set `ORACLE_STORK_WS_URLS`,
+the 50 ms upstream channel. Ordered WebSocket URLs are failover endpoints.
+Use `--provider stork` when the primary subscription is Stork only. To include
+Stork alongside Pyth, set `ORACLE_STORK_WS_URLS`,
 `ORACLE_STORK_AUTH_HEADER`, and `ORACLE_STORK_PRICE_FEEDS`.
 
-Each flush drains pending observations sequentially without waiting for a full
-batch. The flush interval is normally 50 ms, 200 ms for a target with only
-200 ms Pyth subscriptions, and 1 ms if a 1 ms Pyth subscription is configured.
-The publisher keeps only the newest pending observation per feed while a
-transaction is in flight. On MBV V2 a successful send already reports execution;
-the publisher looks up signature status (bounded to 90 s) only if the send
-outcome is uncertain. Keep the publisher pointed at one leader RPC so those
-lookups refer to the same ER. After an idle WebSocket read times out, the
-publisher reconnects rather than reusing a socket that may have a partially read
-message.
+The publisher keeps the newest pending observation per feed. It sends one
+signed Pyth envelope at a time and batches Stork separately. One send RPC is
+active per ER; signature resolution or retry backoff for one provider does not
+prevent the other provider from sending. Transaction success counts execution,
+not whether every selected feed was newer than its on-chain watermark.
 
-If a batch fails because a feed account is unavailable (for example, while a
-legacy feed is briefly undelegated for `resize_price_feed`), the publisher
-temporarily skips that feed, retries the remaining observations, and re-probes
-disabled feeds every 30 s so recovered feeds resume automatically without
-restarting. It also retries with a fresh blockhash when the original
-transaction is known not to have landed and cannot still execute.
+Unavailable feed accounts are re-probed every 30 seconds, including on startup,
+and their pending observations are kept. A send whose outcome remains unknown
+after 90 seconds is reported separately from an expired transaction.
 
-`ORACLE_BATCH_SIZE` caps the number of feeds per transaction (default 127).
-`ORACLE_COMPUTE_UNITS` sets the compute limit per transaction (default 1,000,000).
-Validate those limits on a disposable V2 validator before switching a target.
+`ORACLE_BATCH_SIZE` caps Pyth subscription chunks and feed accounts per batch
+(default 127). Stork is capped further based on its per-feed verification cost.
+`ORACLE_COMPUTE_UNITS` sets the limit per transaction (default 1,000,000).
+Validate sizing on the target MBV V2 runtime before cutover.
 
 ## Consuming price data in a Solana program
 
-The oracle program verifies upstream cryptographic signatures on-chain before
+The signed update instructions verify upstream cryptographic signatures before
 writing prices:
 - **Pyth Lazer** updates (`update_pyth_feeds`) verify Ed25519 signatures via the
   native `Ed25519` precompile against Pyth's read-only `Storage` account
   (`3rdJbqfnagQ4yx9HXJViD4zc4xpiSqmFsKpPuSCQVyQL`).
 - **Stork** updates (`update_stork_feeds`) verify secp256k1 EIP-191 signatures
   against Stork's read-only `stork_config` account
-  (`2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa`).
+  (`2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa`). The first accepted
+  signed update to a legacy Stork account configured with 18 decimals sets
+  its price and exponent to the 12-decimal representation together.
+
+Pyth price age comes from the signed per-feed update time, not the envelope
+delivery time. The receiver layout alone does not establish that a price
+already on the account came from a signed write.
 
 When reading a price in the ER, require the expected feed PDA and oracle
 program owner. The account keeps the exact Pyth receiver field layout in bytes
 `0..133` under the `PriceUpdateV3` discriminator, so existing consumers using
 `PriceUpdateV2::try_deserialize_unchecked` continue working unchanged. Accounts
-with length `>= 141` bytes (all 144-byte feeds, including legacy 134-byte feeds
-migrated via `resize_price_feed`) additionally store the signed millisecond source
-timestamp (`publish_time_ms: i64`, little-endian) at bytes `133..141`.
+with length `>= 141` bytes, including 144-byte feeds, also store the millisecond
+source timestamp (`publish_time_ms: i64`, little-endian) at bytes `133..141` after
+their first accepted signed update. Legacy 134-byte accounts compare times
+at second granularity and cannot enforce ordering within a second.
 
 ```rust
 use anchor_lang::prelude::*;
@@ -146,9 +145,12 @@ Subscribe:
 ### Running tests
 
 The suite was verified with Node.js 22. Run it against disposable state.
-Set `PROVIDER_ENDPOINT` and, if needed,
-`WS_ENDPOINT` to a disposable ER to enable the ER-specific check; without
-`PROVIDER_ENDPOINT`, the suite only uses the local base validator.
+Set `PROVIDER_ENDPOINT` and, if needed, `WS_ENDPOINT` to a disposable ER
+backed by the same fixture-loaded base validator to enable the ER-specific
+check. The ER must see the built test program, the confined feed accounts
+delegated by the preceding tests, and the Pyth and Stork config fixtures from
+`Anchor.toml`. Without `PROVIDER_ENDPOINT`, the suite uses only the local base
+validator.
 
 ```bash
 cd program/ephemeral-oracle

@@ -2,7 +2,8 @@ FROM rust:1.98.1-slim-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml pyth_lazer_list.json ./
 COPY src ./src
-RUN cargo build --release
+COPY program/ephemeral-oracle/programs/ephemeral-oracle/src/wire.rs program/ephemeral-oracle/programs/ephemeral-oracle/src/wire.rs
+RUN cargo build --locked --release
 
 FROM debian:bookworm-slim AS runtime
 

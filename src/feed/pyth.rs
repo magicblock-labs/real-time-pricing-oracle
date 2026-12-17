@@ -5,10 +5,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use pyth_lazer_protocol::{
-    message::SolanaMessage,
-    payload::{PayloadData, PayloadPropertyValue},
-};
+use pyth_lazer_protocol::payload::PayloadData;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing::warn;
@@ -16,9 +13,10 @@ use tracing::warn;
 use super::{
     register, Feed, FeedKind, FrameError, Observation, Observations, Source, Subscription, Upstream,
 };
-use crate::Result;
-
-pub(super) const MAX_FEEDS_PER_SUBSCRIPTION: usize = 249;
+use crate::{
+    wire::{pyth_price, PythEnvelope},
+    Result,
+};
 
 pub(super) struct Pyth {
     feeds: HashMap<u32, usize>,
@@ -49,24 +47,15 @@ impl Pyth {
             return Ok(());
         };
         let raw = decode_solana_blob(&solana).ok_or(FrameError::Invalid)?;
-        let parsed = SolanaMessage::deserialize_slice(&raw).map_err(|_| FrameError::Invalid)?;
+        let envelope = PythEnvelope::parse(&raw).ok_or(FrameError::Invalid)?;
         let payload =
-            PayloadData::deserialize_slice_le(&parsed.payload).map_err(|_| FrameError::Invalid)?;
-        let Some(timestamp_ns) = payload.timestamp_us.as_micros().checked_mul(1_000) else {
-            observations.invalid += 1;
-            return Ok(());
-        };
-
+            PayloadData::deserialize_slice_le(envelope.payload).map_err(|_| FrameError::Invalid)?;
         let shared = Arc::new(raw);
         for feed in payload.feeds {
             let Some(&index) = self.feeds.get(&feed.feed_id.0) else {
                 continue;
             };
-            let has_price = feed
-                .properties
-                .iter()
-                .any(|prop| matches!(prop, PayloadPropertyValue::Price(Some(_))));
-            if has_price {
+            if let Some((timestamp_ns, _, _)) = pyth_price(&feed) {
                 observations.items.push((
                     index,
                     Observation::Pyth {
@@ -89,7 +78,6 @@ impl Subscription {
         ignore_invalid_feeds: bool,
         accounts: &mut Vec<Feed>,
     ) -> Result<Self> {
-        let chunk_size = chunk_size.max(1);
         let requests = ids
             .chunks(chunk_size)
             .enumerate()
@@ -98,7 +86,8 @@ impl Subscription {
                     "type": "subscribe",
                     "subscriptionId": idx + 1,
                     "priceFeedIds": chunk,
-                    "properties": ["price"],
+                    "properties": ["price", "exponent", "feedUpdateTimestamp"],
+                    "deliveryFormat": "json",
                     "formats": ["solana"],
                     "channel": channel,
                     "ignoreInvalidFeeds": ignore_invalid_feeds,

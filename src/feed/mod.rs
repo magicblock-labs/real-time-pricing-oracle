@@ -5,9 +5,12 @@ mod stream;
 use std::{collections::HashMap, fmt::Display, hash::Hash, sync::Arc, time::Duration};
 
 use solana_pubkey::Pubkey;
-use tracing::warn;
 
-use crate::{args::Args, instructions::ID, Result};
+use crate::{
+    args::{Args, StorkConfig},
+    wire::{StorkSignedPrice, ORACLE_ID, PYTH_PROVIDER_SEED, SEED_PREFIX, STORK_PROVIDER_SEED},
+    Result,
+};
 
 use self::{pyth::Pyth, stork::Stork};
 
@@ -29,26 +32,23 @@ impl Feeds {
             urls,
             auth: args.auth_header.clone(),
         });
-        let pyth_chunk_size = pyth::MAX_FEEDS_PER_SUBSCRIPTION.min(args.batch_size as usize);
+        let pyth_chunk_size = args.batch_size as usize;
         let mut subscriptions = if args.catalog {
-            if !args.cleaned_price_feeds().is_empty() || args.channel.is_some() {
-                warn!("--catalog takes precedence; ignoring ORACLE_PRICE_FEEDS and ORACLE_CHANNEL");
-            }
             pyth::Selection::Catalog
                 .subscriptions(upstream, pyth_chunk_size, &mut accounts)
                 .await?
         } else {
-            let cleaned = args.cleaned_price_feeds();
+            let cleaned = args.price_feeds();
             let names: Vec<&str> = if cleaned.is_empty() {
                 vec!["SOLUSD"]
             } else {
                 cleaned.iter().map(String::as_str).collect()
             };
-            if upstream.urls.iter().any(|url| url.contains("stork")) {
+            if args.provider == Provider::Stork {
                 vec![Subscription::stork(upstream, names, &mut accounts)?]
             } else {
                 pyth::Selection::Subset {
-                    channel: args.channel.as_deref(),
+                    channel: args.channel()?.as_deref(),
                     names: &names,
                 }
                 .subscriptions(upstream, pyth_chunk_size, &mut accounts)
@@ -56,13 +56,10 @@ impl Feeds {
             }
         };
 
-        if let Some((stork_urls, stork_auth, stork_feeds)) = args.stork_config()? {
-            let names: Vec<&str> = stork_feeds.iter().map(String::as_str).collect();
+        if let Some(StorkConfig { urls, auth, feeds }) = args.stork_config()? {
+            let names = feeds.iter().map(String::as_str).collect();
             subscriptions.push(Subscription::stork(
-                Arc::new(Upstream {
-                    urls: stork_urls,
-                    auth: stork_auth,
-                }),
+                Arc::new(Upstream { urls, auth }),
                 names,
                 &mut accounts,
             )?);
@@ -87,27 +84,29 @@ pub enum FeedKind {
     Stork,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Provider {
+    Pyth,
+    Stork,
+}
+
 impl FeedKind {
-    fn provider_seed(self) -> &'static [u8] {
+    pub fn provider(self) -> Provider {
         match self {
-            Self::Pyth(_) => b"pyth-lazer",
-            Self::Stork => b"stork-oracle",
+            Self::Pyth(_) => Provider::Pyth,
+            Self::Stork => Provider::Stork,
+        }
+    }
+
+    fn seed(self) -> &'static [u8] {
+        match self.provider() {
+            Provider::Pyth => PYTH_PROVIDER_SEED,
+            Provider::Stork => STORK_PROVIDER_SEED,
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct StorkSignedPrice {
-    pub timestamp_ns: u64,
-    pub quantized_value: i128,
-    pub publisher_merkle_root: [u8; 32],
-    pub value_compute_alg_hash: [u8; 32],
-    pub r: [u8; 32],
-    pub s: [u8; 32],
-    pub v: u8,
-}
-
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Observation {
     Pyth {
         timestamp_ns: u64,
@@ -138,8 +137,8 @@ impl Feed {
             return None;
         }
         let (address, bump) = Pubkey::find_program_address(
-            &[b"price_feed", kind.provider_seed(), symbol.as_bytes()],
-            &ID,
+            &[SEED_PREFIX, kind.seed(), symbol.as_bytes()],
+            &ORACLE_ID,
         );
         Some(Self {
             kind,
