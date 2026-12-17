@@ -12,6 +12,8 @@ pub const FEED_DISCRIMINATOR: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
 pub const UPDATE_PYTH_FEEDS: [u8; 8] = [174, 54, 141, 242, 99, 127, 178, 222];
 pub const UPDATE_STORK_FEEDS: [u8; 8] = [221, 61, 144, 21, 101, 255, 34, 128];
 pub const PRICE_OUT_OF_RANGE_ERROR: u32 = 6001;
+pub const INVALID_SIGNATURE_ERROR: u32 = 6003;
+pub const UNTRUSTED_SIGNER_ERROR: u32 = 6004;
 
 pub const SEED_PREFIX: &[u8] = b"price_feed";
 pub const PYTH_PROVIDER_SEED: &[u8] = b"pyth-lazer";
@@ -45,7 +47,7 @@ pub struct StorkFeedUpdate {
     pub price: StorkSignedPrice,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StorkSignedPrice {
     pub timestamp_ns: u64,
     pub quantized_value: i128,

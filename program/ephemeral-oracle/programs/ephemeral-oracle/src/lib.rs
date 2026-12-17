@@ -281,7 +281,15 @@ pub enum OracleError {
     PriceNotPublished,
 }
 
-// The publisher uses this error to distinguish a bad observation from a batch failure.
-const _: () = assert!(
-    ERROR_CODE_OFFSET + OracleError::PriceOutOfRange as u32 == wire::PRICE_OUT_OF_RANGE_ERROR
-);
+// These codes let the publisher distinguish rejected observations from batch failures.
+const _: () = {
+    assert!(
+        ERROR_CODE_OFFSET + OracleError::PriceOutOfRange as u32 == wire::PRICE_OUT_OF_RANGE_ERROR
+    );
+    assert!(
+        ERROR_CODE_OFFSET + OracleError::InvalidSignature as u32 == wire::INVALID_SIGNATURE_ERROR
+    );
+    assert!(
+        ERROR_CODE_OFFSET + OracleError::UntrustedSigner as u32 == wire::UNTRUSTED_SIGNER_ERROR
+    );
+};

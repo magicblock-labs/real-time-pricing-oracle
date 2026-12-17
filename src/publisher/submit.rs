@@ -13,7 +13,7 @@ use solana_transaction::Transaction;
 use tokio::{sync::Mutex, time};
 use tracing::warn;
 
-use crate::wire::PRICE_OUT_OF_RANGE_ERROR;
+use crate::wire::{INVALID_SIGNATURE_ERROR, PRICE_OUT_OF_RANGE_ERROR, UNTRUSTED_SIGNER_ERROR};
 
 const SEND_TRANSACTION_PREFLIGHT_FAILURE: i64 = -32002;
 const TRANSACTION_REJECTED: i64 = -32003;
@@ -21,9 +21,14 @@ const INVALID_PARAMS: i64 = -32602;
 const MAX_RESOLVE_DURATION: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
-    Succeeded,
+pub(super) enum ObservationError {
     PriceOutOfRange,
+    SignatureRejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Settled(Result<(), ObservationError>),
     Rejected,
     FeedUnavailable,
     Expired,
@@ -45,12 +50,12 @@ pub(super) async fn send(rpc: &RpcClient, gate: &Mutex<()>, transaction: &Transa
         .await
     };
     let error = match response {
-        Ok(_) => return Outcome::Succeeded,
+        Ok(_) => return Outcome::Settled(Ok(())),
         Err(error) => error,
     };
     let outcome = classify_send_error(error.kind());
-    // The lane reports the offending feed after isolating it, not on every split.
-    if outcome != Some(Outcome::PriceOutOfRange) {
+    // The lane reports rejected observations after isolating them.
+    if !matches!(outcome, Some(Outcome::Settled(Err(_)))) {
         warn!(%error, %signature, "Oracle send failed");
     }
     if let Some(outcome) = outcome {
@@ -96,7 +101,10 @@ fn classify_instruction_message(message: &str) -> Outcome {
         .rsplit_once("custom program error: 0x")
         .and_then(|(_, code)| u32::from_str_radix(code, 16).ok());
     match custom {
-        Some(PRICE_OUT_OF_RANGE_ERROR) => Outcome::PriceOutOfRange,
+        Some(PRICE_OUT_OF_RANGE_ERROR) => Outcome::Settled(Err(ObservationError::PriceOutOfRange)),
+        Some(INVALID_SIGNATURE_ERROR | UNTRUSTED_SIGNER_ERROR) => {
+            Outcome::Settled(Err(ObservationError::SignatureRejected))
+        }
         // Anchor: discriminator mismatch, AccountOwnedByWrongProgram, AccountNotInitialized.
         Some(3002 | 3007 | 3012) => Outcome::FeedUnavailable,
         _ => Outcome::Rejected,
@@ -139,7 +147,7 @@ async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outc
                 return match &status.err {
                     Some(error) => classify_transaction_error(error.clone().into())
                         .unwrap_or(Outcome::Rejected),
-                    None => Outcome::Succeeded,
+                    None => Outcome::Settled(Ok(())),
                 };
             }
             Some(None) if expired => return Outcome::Expired,
@@ -181,10 +189,18 @@ mod tests {
                 -32002,
                 "Transaction simulation failed: custom program error: 0x1771"
             ),
-            Some(Outcome::PriceOutOfRange)
+            Some(Outcome::Settled(Err(ObservationError::PriceOutOfRange)))
         );
         assert_eq!(
             classify_rpc_error(-32002, "custom program error: 0x1773"),
+            Some(Outcome::Settled(Err(ObservationError::SignatureRejected)))
+        );
+        assert_eq!(
+            classify_rpc_error(-32003, "custom program error: 0x1774"),
+            Some(Outcome::Settled(Err(ObservationError::SignatureRejected)))
+        );
+        assert_eq!(
+            classify_rpc_error(-32002, "custom program error: 0x1776"),
             Some(Outcome::Rejected)
         );
         assert_eq!(

@@ -106,7 +106,7 @@ impl FeedKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Observation {
     Pyth {
         timestamp_ns: u64,

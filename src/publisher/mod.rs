@@ -3,6 +3,7 @@ mod submit;
 
 use std::{
     ops::Range,
+    result,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,7 +29,8 @@ use crate::{
 };
 
 pub use inbox::Latest;
-use submit::Outcome;
+use inbox::Resolution;
+use submit::{ObservationError, Outcome};
 
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -44,6 +46,7 @@ struct LaneFeed<'a> {
 }
 
 struct Lane<'a> {
+    provider: Provider,
     feeds: Vec<LaneFeed<'a>>,
     cursor: usize,
     limit: usize,
@@ -67,6 +70,7 @@ impl<'a> Lane<'a> {
             .collect();
         feeds.sort_unstable_by_key(|entry| entry.feed.address);
         Self {
+            provider,
             feeds,
             cursor: 0,
             limit,
@@ -122,10 +126,41 @@ impl<'a> Lane<'a> {
         (!self.selected.is_empty()).then_some(0..self.selected.len())
     }
 
-    fn split(&mut self, rows: Range<usize>) {
-        let middle = rows.start + rows.len() / 2;
-        self.splits.push(middle..rows.end);
-        self.splits.push(rows.start..middle);
+    fn settle(
+        &mut self,
+        rows: Range<usize>,
+        latest: &Latest,
+        result: result::Result<(), ObservationError>,
+    ) {
+        if let Err(error) = result {
+            // Stork verifies each row's signature; all Pyth rows share one proof.
+            let per_feed =
+                error == ObservationError::PriceOutOfRange || self.provider == Provider::Stork;
+            if per_feed && rows.len() > 1 {
+                let middle = rows.start + rows.len() / 2;
+                self.splits.push(middle..rows.end);
+                self.splits.push(rows.start..middle);
+                return;
+            }
+            let (position, observation) = &self.selected[rows.start];
+            warn!(
+                provider = ?self.provider,
+                ?error,
+                feeds = rows.len(),
+                first_feed = %self.feeds[*position].feed.symbol,
+                first_timestamp_ns = observation.timestamp_ns(),
+                "Ignoring rejected oracle observations"
+            );
+        }
+
+        let resolution = match result {
+            Ok(()) | Err(ObservationError::PriceOutOfRange) => Resolution::RetirePrice,
+            Err(ObservationError::SignatureRejected) => Resolution::RejectProof,
+        };
+        let observations = self.selected[rows]
+            .iter()
+            .map(|(position, observation)| (self.feeds[*position].index, observation));
+        latest.resolve(observations, resolution);
     }
 
     async fn probe(&mut self, rpc: &RpcClient, positions: Vec<usize>) {
@@ -205,12 +240,8 @@ pub async fn publish(
         return Err("ORACLE_COMPUTE_UNITS is too low for one verified Stork feed".into());
     }
     tokio::join!(
-        publisher.run(Provider::Pyth, pyth, config.period),
-        publisher.run(
-            Provider::Stork,
-            stork,
-            config.period.max(Duration::from_millis(50))
-        ),
+        publisher.run(pyth, config.period),
+        publisher.run(stork, config.period.max(Duration::from_millis(50))),
         async {
             let mut reports = time::interval(Duration::from_secs(10));
             reports.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -224,10 +255,11 @@ pub async fn publish(
 }
 
 impl Publisher<'_> {
-    async fn run(&self, provider: Provider, mut lane: Lane<'_>, period: Duration) {
+    async fn run(&self, mut lane: Lane<'_>, period: Duration) {
         if lane.feeds.is_empty() {
             return;
         }
+        let provider = lane.provider;
         let mut ticks = time::interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut blockhash = None;
@@ -278,31 +310,14 @@ impl Publisher<'_> {
                     continue;
                 }
             };
-            let outcome = submit::send(self.rpc, &self.send_gate, &transaction).await;
-            if outcome == Outcome::Succeeded {
-                executed += 1;
-            } else {
-                failed += 1;
-            }
-            match outcome {
-                Outcome::PriceOutOfRange if rows.len() > 1 => {
-                    lane.split(rows);
-                    continue;
-                }
-                Outcome::Succeeded | Outcome::PriceOutOfRange => {
-                    if outcome == Outcome::PriceOutOfRange {
-                        let (position, observation) = &selected[0];
-                        warn!(
-                            ?provider,
-                            feed = %lane.feeds[*position].feed.symbol,
-                            timestamp_ns = observation.timestamp_ns(),
-                            "Ignoring price outside the feed's precision"
-                        );
+            match submit::send(self.rpc, &self.send_gate, &transaction).await {
+                Outcome::Settled(result) => {
+                    if result.is_ok() {
+                        executed += 1;
+                    } else {
+                        failed += 1;
                     }
-                    self.latest
-                        .retire(selected.iter().map(|(position, observation)| {
-                            (lane.feeds[*position].index, observation.timestamp_ns())
-                        }));
+                    lane.settle(rows, self.latest, result);
                     continue;
                 }
                 Outcome::FeedUnavailable => {
@@ -314,6 +329,7 @@ impl Publisher<'_> {
                 // observation. Back off and start again from the current inbox.
                 Outcome::Rejected => lane.splits.clear(),
             }
+            failed += 1;
             next_send = Instant::now() + RETRY_DELAY;
         }
     }
@@ -370,7 +386,7 @@ mod tests {
         })
     }
 
-    /// Keeps each envelope together even when another envelope has pending feeds.
+    /// Keeps each envelope together and accepts a replacement proof at the same source time.
     #[test]
     fn takes_one_pyth_envelope_at_a_time() {
         let feeds: Vec<_> = (1..=125)
@@ -390,13 +406,25 @@ mod tests {
 
         let index = batches.feeds[batches.selected[0].0].index;
         latest.record([(index, pyth(200, &second))]);
-        assert_eq!(batches.next_batch(&latest), Some(0..1));
+        let newer = batches.next_batch(&latest).unwrap();
+        assert_eq!(newer, 0..1);
         assert_eq!(batches.selected[0].1.timestamp_ns(), 200);
-        latest.retire([(index, 200)]);
-        assert_eq!(batches.next_batch(&latest), Some(0..124));
+        batches.settle(newer, &latest, Ok(()));
+        let batch = batches.next_batch(&latest).unwrap();
+        assert_eq!(batch, 0..124);
+
+        let before = batches.feeds[batches.selected[0].0].index;
+        let after = batches.feeds[batches.selected[1].0].index;
+        latest.record([(before, pyth(100, &second))]);
+        batches.settle(batch, &latest, Err(ObservationError::SignatureRejected));
+        assert!(latest.lock().pending(before) == Some(&pyth(100, &second)));
+        latest.record([(after, pyth(100, &first))]);
+        assert!(latest.lock().pending(after).is_none());
+        latest.record([(after, pyth(100, &second))]);
+        assert_eq!(batches.next_batch(&latest), Some(0..2));
     }
 
-    /// Isolates a bad observation without losing healthy siblings or newer pending values.
+    /// Isolates a bad Stork signature without losing healthy siblings or newer pending values.
     #[test]
     fn retires_only_resolved_observations() {
         let feeds: Vec<_> = ["BTCUSD", "ETHUSD", "SOLUSD", "SUIUSD"]
@@ -418,17 +446,19 @@ mod tests {
         batches.feeds[0].ready = true;
         let batch = batches.next_batch(&latest).unwrap();
         assert_eq!(batch, 0..4);
-        batches.split(batch);
+        batches.settle(batch, &latest, Err(ObservationError::SignatureRejected));
         let left = batches.next_batch(&latest).unwrap();
         assert_eq!(left, 0..2);
-        batches.split(left);
+        batches.settle(left, &latest, Err(ObservationError::SignatureRejected));
 
         let feed_index = |lane: &Lane<'_>, row: usize| lane.feeds[lane.selected[row].0].index;
-        assert_eq!(batches.next_batch(&latest), Some(0..1));
-        latest.retire([(feed_index(&batches, 0), 200)]);
-        assert_eq!(batches.next_batch(&latest), Some(1..2));
+        let good = batches.next_batch(&latest).unwrap();
+        assert_eq!(good, 0..1);
+        batches.settle(good, &latest, Ok(()));
+        let bad = batches.next_batch(&latest).unwrap();
+        assert_eq!(bad, 1..2);
         let bad_index = feed_index(&batches, 1);
-        latest.retire([(bad_index, 200)]);
+        batches.settle(bad, &latest, Err(ObservationError::SignatureRejected));
         latest.record([(bad_index, stork(200))]);
         assert!(latest.lock().pending(bad_index).is_none());
 
@@ -436,7 +466,7 @@ mod tests {
         assert_eq!(right, 2..4);
         let updated_index = feed_index(&batches, 3);
         latest.record([(updated_index, stork(300)), (bad_index, stork(300))]);
-        latest.retire(right.map(|row| (feed_index(&batches, row), 200)));
+        batches.settle(right, &latest, Ok(()));
         assert_eq!(batches.next_batch(&latest), Some(0..2));
         assert!(batches
             .selected

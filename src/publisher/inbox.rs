@@ -12,7 +12,47 @@ pub struct Latest(Mutex<Inbox>);
 #[derive(Default)]
 struct Slot {
     pending: Option<Observation>,
+    rejected: Option<Observation>,
     retired_through: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Resolution {
+    RetirePrice,
+    RejectProof,
+}
+
+impl Slot {
+    fn accepts(&self, observation: &Observation, timestamp: u64) -> bool {
+        if self.retired_through.is_some_and(|last| timestamp <= last)
+            || self.rejected.as_ref() == Some(observation)
+        {
+            return false;
+        }
+        // A new proof can authenticate the same source price after key rotation.
+        self.pending
+            .as_ref()
+            .is_none_or(|pending| timestamp >= pending.timestamp_ns() && pending != observation)
+    }
+
+    fn resolve(&mut self, observation: &Observation, resolution: Resolution) {
+        match resolution {
+            Resolution::RetirePrice => {
+                let timestamp = observation.timestamp_ns();
+                self.retired_through = self.retired_through.max(Some(timestamp));
+                // Keep a newer observation that arrived while this batch was in flight.
+                self.pending
+                    .take_if(|price| price.timestamp_ns() <= timestamp);
+                self.rejected
+                    .take_if(|price| price.timestamp_ns() <= timestamp);
+            }
+            Resolution::RejectProof => {
+                // Only remove the rejected proof, not another signature for the same price.
+                let rejected = self.pending.take_if(|pending| pending == observation);
+                self.rejected = Some(rejected.unwrap_or_else(|| observation.clone()));
+            }
+        }
+    }
 }
 
 pub(super) struct Inbox {
@@ -62,12 +102,7 @@ impl Latest {
                 continue;
             }
             let slot = &mut inbox.slots[index];
-            let retired = slot.retired_through.is_some_and(|last| timestamp <= last);
-            let superseded = slot
-                .pending
-                .as_ref()
-                .is_some_and(|pending| timestamp <= pending.timestamp_ns());
-            if retired || superseded {
+            if !slot.accepts(&observation, timestamp) {
                 continue;
             }
             let replaced = slot.pending.replace(observation).is_some();
@@ -80,20 +115,14 @@ impl Latest {
         self.0.lock().expect("publisher inbox poisoned")
     }
 
-    /// Forgets observations that executed or were individually rejected.
-    pub(super) fn retire(&self, observations: impl IntoIterator<Item = (usize, u64)>) {
+    pub(super) fn resolve<'a>(
+        &self,
+        observations: impl IntoIterator<Item = (usize, &'a Observation)>,
+        resolution: Resolution,
+    ) {
         let mut inbox = self.lock();
-        for (index, timestamp) in observations {
-            let slot = &mut inbox.slots[index];
-            slot.retired_through = slot.retired_through.max(Some(timestamp));
-            // Keep a newer observation that arrived while this batch was in flight.
-            if slot
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.timestamp_ns() <= timestamp)
-            {
-                slot.pending = None;
-            }
+        for (index, observation) in observations {
+            inbox.slots[index].resolve(observation, resolution);
         }
     }
 
