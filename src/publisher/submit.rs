@@ -145,8 +145,9 @@ async fn resolve_send(rpc: &RpcClient, signature: Signature, hash: Hash) -> Outc
         match signature_status {
             Some(Some(status)) if status.satisfies_commitment(commitment) => {
                 return match &status.err {
-                    Some(error) => classify_transaction_error(error.clone().into())
-                        .unwrap_or(Outcome::Rejected),
+                    Some(error) => {
+                        classify_transaction_error(error.clone()).unwrap_or(Outcome::Rejected)
+                    }
                     None => Outcome::Settled(Ok(())),
                 };
             }

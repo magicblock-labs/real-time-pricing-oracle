@@ -7,12 +7,13 @@ use std::{collections::HashMap, fmt::Display, hash::Hash, sync::Arc, time::Durat
 use solana_pubkey::Pubkey;
 
 use crate::{
-    args::{Args, StorkConfig},
+    args::{Args, PrimaryFeeds, StorkConfig},
     wire::{StorkSignedPrice, ORACLE_ID, PYTH_PROVIDER_SEED, SEED_PREFIX, STORK_PROVIDER_SEED},
     Result,
 };
 
 use self::{pyth::Pyth, stork::Stork};
+pub use pyth::Channel;
 
 pub struct Feeds {
     pub subscriptions: Vec<Subscription>,
@@ -33,34 +34,29 @@ impl Feeds {
             auth: args.auth_header.clone(),
         });
         let pyth_chunk_size = args.batch_size as usize;
-        let mut subscriptions = if args.catalog {
-            pyth::Selection::Catalog
-                .subscriptions(upstream, pyth_chunk_size, &mut accounts)
-                .await?
-        } else {
-            let cleaned = args.price_feeds();
-            let names: Vec<&str> = if cleaned.is_empty() {
-                vec!["SOLUSD"]
-            } else {
-                cleaned.iter().map(String::as_str).collect()
-            };
-            if args.provider == Provider::Stork {
+        let mut subscriptions = match args.primary_feeds()? {
+            PrimaryFeeds::Catalog(path) => {
+                Subscription::pyth_catalog(upstream, path, pyth_chunk_size, &mut accounts)?
+            }
+            PrimaryFeeds::Pyth { channel, names } => vec![
+                Subscription::pyth_subset(
+                    upstream,
+                    channel,
+                    &names,
+                    pyth_chunk_size,
+                    &mut accounts,
+                )
+                .await?,
+            ],
+            PrimaryFeeds::Stork(names) => {
                 vec![Subscription::stork(upstream, names, &mut accounts)?]
-            } else {
-                pyth::Selection::Subset {
-                    channel: args.channel()?.as_deref(),
-                    names: &names,
-                }
-                .subscriptions(upstream, pyth_chunk_size, &mut accounts)
-                .await?
             }
         };
 
         if let Some(StorkConfig { urls, auth, feeds }) = args.stork_config()? {
-            let names = feeds.iter().map(String::as_str).collect();
             subscriptions.push(Subscription::stork(
                 Arc::new(Upstream { urls, auth }),
-                names,
+                feeds,
                 &mut accounts,
             )?);
         }

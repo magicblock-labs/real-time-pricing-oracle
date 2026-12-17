@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use pyth_lazer_protocol::payload::PayloadData;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tracing::warn;
 
@@ -17,6 +19,39 @@ use crate::{
     wire::{pyth_price, PythEnvelope},
     Result,
 };
+
+const BUILTIN_CATALOG: &str = include_str!("../../pyth_lazer_list.json");
+
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum Channel {
+    #[serde(rename = "real_time")]
+    RealTime,
+    #[serde(rename = "fixed_rate@1ms")]
+    Ms1,
+    #[serde(rename = "fixed_rate@50ms")]
+    Ms50,
+    #[serde(rename = "fixed_rate@200ms")]
+    Ms200,
+}
+
+impl Channel {
+    pub fn from_config(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(Self::Ms50);
+        }
+        serde_json::from_value(Value::String(value.to_ascii_lowercase()))
+            .map_err(|_| format!("invalid oracle channel: {value}").into())
+    }
+
+    fn period(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Ms1 => 1,
+            Self::Ms50 | Self::RealTime => 50,
+            Self::Ms200 => 200,
+        })
+    }
+}
 
 pub(super) struct Pyth {
     feeds: HashMap<u32, usize>,
@@ -70,9 +105,63 @@ impl Pyth {
 }
 
 impl Subscription {
+    pub(super) fn pyth_catalog(
+        upstream: Arc<Upstream>,
+        path: Option<&Path>,
+        chunk_size: usize,
+        accounts: &mut Vec<Feed>,
+    ) -> Result<Vec<Self>> {
+        let entries: Vec<CatalogEntry> = if let Some(path) = path {
+            let catalog = fs::read(path).map_err(|error| {
+                format!("could not read Pyth catalog {}: {error}", path.display())
+            })?;
+            serde_json::from_slice(&catalog)
+                .map_err(|error| format!("invalid Pyth catalog {}: {error}", path.display()))?
+        } else {
+            serde_json::from_str(BUILTIN_CATALOG)?
+        };
+
+        let mut groups = BTreeMap::<Channel, Vec<u32>>::new();
+        for entry in entries {
+            groups
+                .entry(entry.min_channel)
+                .or_default()
+                .push(entry.pyth_lazer_id);
+        }
+        groups
+            .into_iter()
+            .map(|(channel, ids)| {
+                Self::pyth(
+                    Arc::clone(&upstream),
+                    channel,
+                    ids,
+                    chunk_size,
+                    true,
+                    accounts,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) async fn pyth_subset(
+        upstream: Arc<Upstream>,
+        channel: Channel,
+        names: &[String],
+        chunk_size: usize,
+        accounts: &mut Vec<Feed>,
+    ) -> Result<Self> {
+        let symbols: Vec<PythSymbol> = serde_json::from_str(BUILTIN_CATALOG)?;
+        let ids = match feed_ids(&symbols, names) {
+            Ok(ids) => ids,
+            Err(_) => feed_ids(&fetch_symbols().await?, names)
+                .map_err(|name| format!("unknown Pyth feed: {name}"))?,
+        };
+        Self::pyth(upstream, channel, ids, chunk_size, false, accounts)
+    }
+
     fn pyth(
         upstream: Arc<Upstream>,
-        channel: &str,
+        channel: Channel,
         ids: Vec<u32>,
         chunk_size: usize,
         ignore_invalid_feeds: bool,
@@ -95,15 +184,10 @@ impl Subscription {
                 .to_string()
             })
             .collect();
-        let millis = match channel {
-            "fixed_rate@200ms" => 200,
-            "fixed_rate@1ms" => 1,
-            _ => 50,
-        };
         Ok(Self {
             upstream,
             requests,
-            period: Duration::from_millis(millis),
+            period: channel.period(),
             source: Source::Pyth(Pyth {
                 feeds: register(ids, |&id| FeedKind::Pyth(id), accounts)?,
             }),
@@ -111,81 +195,28 @@ impl Subscription {
     }
 }
 
-pub(super) enum Selection<'a> {
-    Catalog,
-    Subset {
-        channel: Option<&'a str>,
-        names: &'a [&'a str],
-    },
-}
-
-impl Selection<'_> {
-    pub(super) async fn subscriptions(
-        self,
-        upstream: Arc<Upstream>,
-        chunk_size: usize,
-        accounts: &mut Vec<Feed>,
-    ) -> Result<Vec<Subscription>> {
-        let symbols: Vec<PythSymbol> =
-            serde_json::from_str(include_str!("../../pyth_lazer_list.json"))?;
-        match self {
-            Self::Catalog => {
-                let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-                for symbol in symbols {
-                    let channel = symbol.min_channel.ok_or("catalog symbol lacks a channel")?;
-                    groups
-                        .entry(channel)
-                        .or_default()
-                        .push(symbol.pyth_lazer_id);
-                }
-                groups
-                    .into_iter()
-                    .map(|(channel, ids)| {
-                        Subscription::pyth(
-                            Arc::clone(&upstream),
-                            &channel,
-                            ids,
-                            chunk_size,
-                            true,
-                            accounts,
-                        )
-                    })
-                    .collect()
-            }
-            Self::Subset { channel, names } => {
-                let ids = match feed_ids(&symbols, names) {
-                    Ok(ids) => ids,
-                    Err(_) => {
-                        let symbols = fetch_symbols().await?;
-                        feed_ids(&symbols, names)
-                            .map_err(|name| format!("unknown Pyth feed: {name}"))?
-                    }
-                };
-                let channel = channel.unwrap_or("fixed_rate@50ms");
-                Ok(vec![Subscription::pyth(
-                    upstream, channel, ids, chunk_size, false, accounts,
-                )?])
-            }
-        }
-    }
+#[derive(Deserialize)]
+struct CatalogEntry {
+    pyth_lazer_id: u32,
+    min_channel: Channel,
 }
 
 #[derive(Deserialize)]
 struct PythSymbol {
     name: String,
     pyth_lazer_id: u32,
-    min_channel: Option<String>,
 }
 
 fn feed_ids<'a>(
     symbols: &[PythSymbol],
-    names: &[&'a str],
+    names: &'a [String],
 ) -> std::result::Result<Vec<u32>, &'a str> {
     let mut ids = Vec::with_capacity(names.len());
-    for &name in names {
-        let Some(symbol) = symbols.iter().find(|symbol| symbol.name == name) else {
-            return Err(name);
-        };
+    for name in names {
+        let symbol = symbols
+            .iter()
+            .find(|symbol| symbol.name == name.as_str())
+            .ok_or(name.as_str())?;
         ids.push(symbol.pyth_lazer_id);
     }
     Ok(ids)
@@ -286,7 +317,7 @@ mod tests {
         let mut accounts = Vec::new();
         let sub = Subscription::pyth(
             Arc::clone(&upstream),
-            "fixed_rate@200ms",
+            Channel::Ms200,
             ids.clone(),
             127,
             true,
@@ -299,7 +330,7 @@ mod tests {
         let mut chunked_accounts = Vec::new();
         let chunked = Subscription::pyth(
             upstream,
-            "fixed_rate@200ms",
+            Channel::Ms200,
             ids,
             50,
             true,

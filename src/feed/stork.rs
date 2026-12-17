@@ -41,17 +41,16 @@ impl Stork {
 impl Subscription {
     pub(super) fn stork(
         upstream: Arc<Upstream>,
-        names: Vec<&str>,
+        names: Vec<String>,
         accounts: &mut Vec<Feed>,
     ) -> Result<Self> {
         let request = json!({"type": "subscribe", "data": names}).to_string();
-        let symbols = names.into_iter().map(str::to_owned).collect();
         Ok(Self {
             upstream,
             requests: vec![request],
             period: Duration::from_millis(50),
             source: Source::Stork(Stork {
-                feeds: register(symbols, |_| FeedKind::Stork, accounts)?,
+                feeds: register(names, |_| FeedKind::Stork, accounts)?,
             }),
         })
     }

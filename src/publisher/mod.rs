@@ -2,6 +2,7 @@ mod inbox;
 mod submit;
 
 use std::{
+    mem,
     ops::Range,
     result,
     sync::Arc,
@@ -33,9 +34,11 @@ use inbox::Resolution;
 use submit::{ObservationError, Outcome};
 
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_TRANSACTION_BYTES: u64 = u16::MAX as u64;
+const PYTH_BATCHES_PER_TICK: usize = 2;
 // Engine charges 25,000 CU per recovery; leave room for hashes and account writes.
 const STORK_BUDGET_PER_FEED: u32 = 37_500;
 
@@ -45,6 +48,11 @@ struct LaneFeed<'a> {
     ready: bool,
 }
 
+struct SelectedFeed {
+    position: usize,
+    observation: Observation,
+}
+
 struct Lane<'a> {
     provider: Provider,
     feeds: Vec<LaneFeed<'a>>,
@@ -52,7 +60,7 @@ struct Lane<'a> {
     limit: usize,
     // Split retries reference the original, PDA-ordered selection. Keep its
     // observations intact until the splits are resolved.
-    selected: Vec<(usize, Observation)>,
+    selected: Vec<SelectedFeed>,
     splits: Vec<Range<usize>>,
 }
 
@@ -111,18 +119,21 @@ impl<'a> Lane<'a> {
                 deferred.get_or_insert(position);
                 continue;
             }
-            self.selected.push((position, observation.clone()));
+            self.selected.push(SelectedFeed {
+                position,
+                observation: observation.clone(),
+            });
             self.cursor = (position + 1) % len;
             if self.selected.len() == self.limit {
                 break;
             }
         }
+        drop(inbox);
         if let Some(position) = deferred {
             self.cursor = position;
         }
-        // Positions already follow PDA order; only the rotated selection needs sorting.
-        self.selected
-            .sort_unstable_by_key(|&(position, _)| position);
+        // The scan can wrap around, but account metas must follow PDA order.
+        self.selected.sort_unstable_by_key(|entry| entry.position);
         (!self.selected.is_empty()).then_some(0..self.selected.len())
     }
 
@@ -142,13 +153,13 @@ impl<'a> Lane<'a> {
                 self.splits.push(rows.start..middle);
                 return;
             }
-            let (position, observation) = &self.selected[rows.start];
+            let first = &self.selected[rows.start];
             warn!(
                 provider = ?self.provider,
                 ?error,
                 feeds = rows.len(),
-                first_feed = %self.feeds[*position].feed.symbol,
-                first_timestamp_ns = observation.timestamp_ns(),
+                first_feed = %self.feeds[first.position].feed.symbol,
+                first_timestamp_ns = first.observation.timestamp_ns(),
                 "Ignoring rejected oracle observations"
             );
         }
@@ -159,7 +170,7 @@ impl<'a> Lane<'a> {
         };
         let observations = self.selected[rows]
             .iter()
-            .map(|(position, observation)| (self.feeds[*position].index, observation));
+            .map(|entry| (self.feeds[entry.position].index, &entry.observation));
         latest.resolve(observations, resolution);
     }
 
@@ -200,6 +211,17 @@ pub struct PublishConfig {
     pub period: Duration,
     pub batch_size: usize,
     pub compute_units: u32,
+}
+
+#[derive(Default)]
+struct TransactionWindow {
+    executed: usize,
+    failed: usize,
+}
+
+enum AfterFlush {
+    NextTick,
+    Backoff,
 }
 
 struct Publisher<'a> {
@@ -243,7 +265,7 @@ pub async fn publish(
         publisher.run(pyth, config.period),
         publisher.run(stork, config.period.max(Duration::from_millis(50))),
         async {
-            let mut reports = time::interval(Duration::from_secs(10));
+            let mut reports = time::interval(REPORT_INTERVAL);
             reports.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 reports.tick().await;
@@ -265,11 +287,12 @@ impl Publisher<'_> {
         let mut blockhash = None;
         let mut next_probe = Instant::now();
         let mut next_send = Instant::now();
-        let mut next_report = Instant::now() + Duration::from_secs(10);
-        let (mut executed, mut failed) = (0usize, 0usize);
+        let mut next_report = Instant::now() + REPORT_INTERVAL;
+        let mut window = TransactionWindow::default();
         loop {
             ticks.tick().await;
             if Instant::now() >= next_report {
+                let TransactionWindow { executed, failed } = mem::take(&mut window);
                 let disabled = lane.feeds.iter().filter(|entry| !entry.ready).count();
                 info!(
                     ?provider,
@@ -279,8 +302,7 @@ impl Publisher<'_> {
                     disabled,
                     "Oracle transaction window"
                 );
-                (executed, failed) = (0, 0);
-                next_report = Instant::now() + Duration::from_secs(10);
+                next_report = Instant::now() + REPORT_INTERVAL;
             }
             if Instant::now() >= next_probe {
                 let unavailable = lane
@@ -295,43 +317,62 @@ impl Publisher<'_> {
             if Instant::now() < next_send {
                 continue;
             }
+            if let AfterFlush::Backoff = self.flush(&mut lane, &mut blockhash, &mut window).await {
+                next_send = Instant::now() + RETRY_DELAY;
+            }
+        }
+    }
+
+    async fn flush(
+        &self,
+        lane: &mut Lane<'_>,
+        blockhash: &mut Option<(Instant, Hash)>,
+        window: &mut TransactionWindow,
+    ) -> AfterFlush {
+        let provider = lane.provider;
+        let batch_limit = match provider {
+            // Both Pyth cadences can have an envelope ready on the same tick.
+            Provider::Pyth => PYTH_BATCHES_PER_TICK,
+            Provider::Stork => 1,
+        };
+        for _ in 0..batch_limit {
             let Some(rows) = lane.next_batch(self.latest) else {
-                continue;
+                break;
             };
             let selected = &lane.selected[rows.clone()];
             let observations = selected
                 .iter()
-                .map(|(position, observation)| (lane.feeds[*position].feed, observation));
-            let transaction = match self.transaction(observations, &mut blockhash).await {
+                .map(|entry| (lane.feeds[entry.position].feed, &entry.observation));
+            let transaction = match self.transaction(observations, blockhash).await {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     warn!(?provider, %error, "Could not build oracle transaction");
-                    next_send = Instant::now() + RETRY_DELAY;
-                    continue;
+                    return AfterFlush::Backoff;
                 }
             };
             match submit::send(self.rpc, &self.send_gate, &transaction).await {
                 Outcome::Settled(result) => {
-                    if result.is_ok() {
-                        executed += 1;
-                    } else {
-                        failed += 1;
-                    }
                     lane.settle(rows, self.latest, result);
-                    continue;
+                    if result.is_ok() {
+                        window.executed += 1;
+                        continue;
+                    }
+                    window.failed += 1;
+                    break;
                 }
                 Outcome::FeedUnavailable => {
-                    let rejected = selected.iter().map(|&(position, _)| position).collect();
+                    let rejected = selected.iter().map(|entry| entry.position).collect();
                     lane.probe(self.rpc, rejected).await;
                 }
-                Outcome::Expired | Outcome::Uncertain => blockhash = None,
+                Outcome::Expired | Outcome::Uncertain => *blockhash = None,
                 // A batch-wide rejection is not evidence against any individual
                 // observation. Back off and start again from the current inbox.
                 Outcome::Rejected => lane.splits.clear(),
             }
-            failed += 1;
-            next_send = Instant::now() + RETRY_DELAY;
+            window.failed += 1;
+            return AfterFlush::Backoff;
         }
+        AfterFlush::NextTick
     }
 
     async fn transaction<'a>(
@@ -404,17 +445,17 @@ mod tests {
         latest.record(observations);
         assert_eq!(batches.next_batch(&latest), Some(0..125));
 
-        let index = batches.feeds[batches.selected[0].0].index;
+        let index = batches.feeds[batches.selected[0].position].index;
         latest.record([(index, pyth(200, &second))]);
         let newer = batches.next_batch(&latest).unwrap();
         assert_eq!(newer, 0..1);
-        assert_eq!(batches.selected[0].1.timestamp_ns(), 200);
+        assert_eq!(batches.selected[0].observation.timestamp_ns(), 200);
         batches.settle(newer, &latest, Ok(()));
         let batch = batches.next_batch(&latest).unwrap();
         assert_eq!(batch, 0..124);
 
-        let before = batches.feeds[batches.selected[0].0].index;
-        let after = batches.feeds[batches.selected[1].0].index;
+        let before = batches.feeds[batches.selected[0].position].index;
+        let after = batches.feeds[batches.selected[1].position].index;
         latest.record([(before, pyth(100, &second))]);
         batches.settle(batch, &latest, Err(ObservationError::SignatureRejected));
         assert!(latest.lock().pending(before) == Some(&pyth(100, &second)));
@@ -451,7 +492,8 @@ mod tests {
         assert_eq!(left, 0..2);
         batches.settle(left, &latest, Err(ObservationError::SignatureRejected));
 
-        let feed_index = |lane: &Lane<'_>, row: usize| lane.feeds[lane.selected[row].0].index;
+        let feed_index =
+            |lane: &Lane<'_>, row: usize| lane.feeds[lane.selected[row].position].index;
         let good = batches.next_batch(&latest).unwrap();
         assert_eq!(good, 0..1);
         batches.settle(good, &latest, Ok(()));
@@ -471,7 +513,7 @@ mod tests {
         assert!(batches
             .selected
             .iter()
-            .all(|(_, price)| price.timestamp_ns() == 300));
+            .all(|entry| entry.observation.timestamp_ns() == 300));
     }
 
     /// Rotates Stork feeds at capacity, keeps providers separate and ignores future observations.
@@ -495,7 +537,8 @@ mod tests {
             latest.record(observations);
             let batch = batches.next_batch(&latest).unwrap();
             assert_eq!(batch.len(), 4);
-            for &(index, _) in &batches.selected[batch] {
+            for selected in &batches.selected[batch] {
+                let index = selected.position;
                 seen[batches.feeds[index].index] = true;
             }
         }
