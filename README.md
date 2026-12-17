@@ -21,55 +21,64 @@ The project is structured as follows:
 cargo run -- --auth-header "Bearer <your_auth_token>" --ws-urls "ws_url1,ws_url2" --cluster "https://devnet.magicblock.app"
 ```
 
-## Consuming Price Data in a Solana Program
+## Consuming price data in a Solana program
 
+The oracle program verifies upstream cryptographic signatures on-chain before
+writing prices:
+- **Pyth Lazer** updates (`update_pyth_feeds`) verify Ed25519 signatures via the
+  native `Ed25519` precompile against Pyth's read-only `Storage` account
+  (`3rdJbqfnagQ4yx9HXJViD4zc4xpiSqmFsKpPuSCQVyQL`).
+- **Stork** updates (`update_stork_feeds`) verify secp256k1 EIP-191 signatures
+  against Stork's read-only `stork_config` account
+  (`2Fp5dQCk7zNGxyFjKifxU79YYD1UJrQnT2YBwVoK4npa`).
 
-1. Add pyth sdk
-
-```bash
-cargo add pyth_solana_receiver_sdk
-```
-
-2. Define the instruction context, passing the account as AccountInfo
+When reading a price in the ER, require the expected feed PDA and oracle
+program owner. The account keeps the exact Pyth receiver field layout in bytes
+`0..133` under the `PriceUpdateV3` discriminator, so existing consumers using
+`PriceUpdateV2::try_deserialize_unchecked` continue working unchanged. Accounts
+with length `>= 141` bytes (all 144-byte feeds, including legacy 134-byte feeds
+migrated via `resize_price_feed`) additionally store the signed millisecond source
+timestamp (`publish_time_ms: i64`, little-endian) at bytes `133..141`.
 
 ```rust
+use anchor_lang::prelude::*;
+use pyth_solana_receiver_sdk::price_update::PriceUpdateV2;
+
+const ORACLE_PROGRAM: Pubkey = pubkey!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
+const SOL_USD_FEED: Pubkey = pubkey!("ENYwebBThHzmzwPLAQvCucUTsjyfBSZdD9ViXksS4jPu");
+const PRICE_UPDATE_V3: [u8; 8] = [234, 161, 14, 36, 172, 239, 15, 232];
+const PUBLISH_TIME_MS_OFFSET: usize = 133;
+
 #[derive(Accounts)]
-pub struct Sample<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    /// CHECK: the correct price feed
-    pub price_update: AccountInfo<'info>,
+pub struct ReadPrice<'info> {
+    /// CHECK: The address and owner are checked here; the handler checks the discriminator.
+    #[account(address = SOL_USD_FEED, owner = ORACLE_PROGRAM)]
+    pub feed: UncheckedAccount<'info>,
+}
+
+pub fn read_price(ctx: Context<ReadPrice>) -> Result<()> {
+    let data = ctx.accounts.feed.try_borrow_data()?;
+    require!(
+        data.starts_with(&PRICE_UPDATE_V3),
+        anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch
+    );
+    let update = PriceUpdateV2::try_deserialize_unchecked(&mut data.as_ref())?;
+    let price = update.get_price_no_older_than(&Clock::get()?, 60, &SOL_USD_FEED.to_bytes())?;
+    let publish_time_ms = data
+        .get(PUBLISH_TIME_MS_OFFSET..PUBLISH_TIME_MS_OFFSET + 8)
+        .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+        .map(i64::from_le_bytes)
+        .filter(|&ms| ms > 0);
+    msg!("SOL/USD: {} * 10^(-{}) @ {:?}ms", price.price, price.exponent, publish_time_ms);
+    Ok(())
 }
 ```
 
-3. Deserialize and use the price data
-
-```rust
-    pub fn sample(ctx: Context<Sample>) -> Result<()> {
-        // Deserialize the price feed
-        let price_update = PriceUpdateV2::try_deserialize_unchecked
-            (&mut (*ctx.accounts.price_update.data.borrow()).as_ref(),
-            ).map_err(Into::<Error>::into)?;
-
-        // get_price_no_older_than will fail if the price update is more than 30 seconds old
-        let maximum_age: u64 = 60;
-
-        // Get the price feed id
-        let feed_id: [u8; 32] = ctx.accounts.price_update.key().to_bytes();
-
-        msg!("The price update is: {}", price_update.price_message.price);
-        let price = price_update.get_price_no_older_than(&Clock::get()?, maximum_age, &feed_id)?;
-
-        // Sample output:
-        // The price is (7160106530699 ± 5129162301) * 10^-8
-        msg!("The price is ({} ± {}) * 10^{}", price.price, price.conf, price.exponent);
-        msg!("The price is: {}", price.price as f64 * 10_f64.powi(price.exponent));
-
-        Ok(())
-    }
-```
-
-- [programs/ephemeral-oracle/programs/ephemeral-oracle/src/lib.rs](programs/ephemeral-oracle/programs/ephemeral-oracle/src/lib.rs)
+This example assumes the feed ID was set to the PDA at initialization, as in the
+[program example](program/ephemeral-oracle/programs/ephemeral-oracle/src/lib.rs).
+Use the configured feed ID if it differs. Existing feeds store decimal places
+as a positive exponent (for example, `8`), so divide the integer price by
+`10^exponent`.
 
 ## Example Price Feeds
 
@@ -84,7 +93,7 @@ pub struct Sample<'info> {
 
 https://realtime-price-tracker.vercel.app/
 
-### Subcribe to a price feed
+### Subscribe to a price feed
 
 Connect:
 
@@ -100,8 +109,14 @@ Subscribe:
 
 ### Running tests
 
+The suite was verified with Node.js 22. Run it against disposable state.
+Set `PROVIDER_ENDPOINT` and, if needed,
+`WS_ENDPOINT` to a disposable ER to enable the ER-specific check; without
+`PROVIDER_ENDPOINT`, the suite only uses the local base validator.
+
 ```bash
-anchor test -- --features test-mode
+cd program/ephemeral-oracle
+anchor test --validator legacy -- --features test-mode
 ```
 
 

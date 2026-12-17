@@ -1,27 +1,25 @@
+mod delegation;
 mod state;
+mod verify;
 
-use crate::state::UpdateData;
-use anchor_lang::prelude::borsh::{BorshSchema, BorshSerialize};
 use anchor_lang::prelude::*;
-use anchor_lang::require_keys_eq;
-use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
-use anchor_lang::solana_program::program::invoke_signed;
-use anchor_lang::solana_program::{system_instruction, system_program};
-use core::mem::size_of;
-use ephemeral_rollups_sdk::anchor::{commit, ephemeral};
-use ephemeral_rollups_sdk::ephem::commit_and_undelegate_accounts;
-use ephemeral_rollups_sdk::types::DelegateAccountArgs;
-use ephemeral_rollups_sdk::utils::{
-    close_pda, close_pda_with_system_transfer, create_pda, seeds_with_bump,
+use ephemeral_rollups_sdk::{anchor::ephemeral, utils::close_pda};
+use solana_instructions_sysvar as instructions;
+
+pub use delegation::*;
+pub use state::{PriceUpdateV3, PythFeedTarget, StorkFeedUpdate};
+pub use verify::{PYTH_LAZER_PROGRAM_ID, PYTH_STORAGE_ID, STORK_CONFIG_ID, STORK_PROGRAM_ID};
+
+use state::{
+    apply_verified_update, format_u32, verify_feed_pda, PYTH_PROVIDER_SEED, SEED_PREFIX,
+    STORK_PROVIDER_SEED, STORK_QUANTIZATION_DIVISOR,
 };
-use pyth_solana_receiver_sdk::price_update::{PriceFeedMessage, PriceUpdateV2, VerificationLevel};
+use verify::{read_stork_evm_pubkey, verify_pyth_messages, verify_stork_evm_signature};
 
 declare_id!("PriCems5tHihc6UDXDjzjeawomAwBduWMGAi8ZUjppd");
 
 #[cfg(not(feature = "test-mode"))]
 const ORACLE_IDENTITY: Pubkey = pubkey!("MPUxHCpNUy3K1CSVhebAmTbcTCKVxfk9YMDcUP2ZnEA");
-const SEED_PREFIX: &[u8] = b"price_feed";
-const DELEGATE_WITH_ANY_VALIDATOR_DISCRIMINATOR: u8 = 19;
 
 #[ephemeral]
 #[program]
@@ -35,47 +33,109 @@ pub mod ephemeral_oracle {
         feed_id: [u8; 32],
         exponent: i32,
     ) -> Result<()> {
-        let clock = Clock::get()?;
-        let price_feed = &mut ctx.accounts.price_feed;
-
-        price_feed.write_authority = ctx.accounts.payer.key();
-        price_feed.posted_slot = 0;
-        price_feed.verification_level = VerificationLevel::Full;
-        price_feed.price_message = PriceFeedMessage {
+        ensure_oracle(&ctx.accounts.payer)?;
+        ctx.accounts.price_feed.initialize(
+            ctx.accounts.payer.key(),
             feed_id,
-            ema_conf: 0,
-            ema_price: 0,
-            price: 0,
-            conf: 0,
             exponent,
-            prev_publish_time: clock.unix_timestamp,
-            publish_time: clock.unix_timestamp,
-        };
+            Clock::get()?.unix_timestamp,
+        );
         Ok(())
     }
 
-    pub fn update_price_feed(
-        ctx: Context<UpdatePriceFeed>,
+    pub fn resize_price_feed(
+        ctx: Context<ResizePriceFeed>,
         _provider: String,
-        update_data: UpdateData,
+        _symbol: String,
     ) -> Result<()> {
         ensure_oracle(&ctx.accounts.payer)?;
+        let info = ctx.accounts.price_feed.to_account_info();
+        let mut data = info.try_borrow_mut_data()?;
+        if data[PriceUpdateV3::PUBLISH_TIME_MS_OFFSET + 1..PriceUpdateV3::EXTENDED_LEN] == [0u8; 7]
+        {
+            data[PriceUpdateV3::PUBLISH_TIME_MS_OFFSET] = 0;
+        }
+        Ok(())
+    }
+
+    pub fn update_pyth_feeds<'info>(
+        ctx: Context<'info, UpdatePythFeeds<'info>>,
+        messages: Vec<Vec<u8>>,
+        targets: Vec<PythFeedTarget>,
+        ed25519_instruction_index: u16,
+    ) -> Result<()> {
+        ensure_oracle(&ctx.accounts.payer)?;
+        let accounts = ctx.remaining_accounts;
+        require!(
+            !targets.is_empty() && targets.len() == accounts.len(),
+            OracleError::InvalidBatch
+        );
 
         let clock = Clock::get()?;
-        let price_feed = &mut ctx.accounts.price_feed;
+        let mut observations = verify_pyth_messages(
+            &ctx.accounts.pyth_storage.to_account_info(),
+            &ctx.accounts.instructions_sysvar.to_account_info(),
+            &messages,
+            ed25519_instruction_index,
+            clock.unix_timestamp,
+        )?;
+        observations.sort_unstable_by_key(|obs| (obs.feed_id, obs.timestamp_us));
 
-        let new_price: i64 = update_data.temporal_numeric_value.quantized_value as i64;
-        let prev = price_feed.price_message;
+        let mut previous = None;
+        let mut id_buf = [0u8; 10];
+        for (target, account) in targets.iter().zip(accounts) {
+            require!(previous < Some(account.key), OracleError::InvalidBatch);
+            previous = Some(account.key);
 
-        price_feed.posted_slot = clock.slot;
-        price_feed.price_message = PriceFeedMessage {
-            prev_publish_time: prev.publish_time,
-            price: new_price,
-            publish_time: (update_data.temporal_numeric_value.timestamp_ns / 1_000_000_000) as i64,
-            ..prev
-        };
-        price_feed.verification_level = VerificationLevel::Full;
+            let symbol = format_u32(target.feed_id, &mut id_buf);
+            verify_feed_pda(account, PYTH_PROVIDER_SEED, symbol, target.bump)?;
 
+            let upper = observations.partition_point(|obs| obs.feed_id <= target.feed_id);
+            let obs = upper
+                .checked_sub(1)
+                .and_then(|idx| observations.get(idx))
+                .filter(|obs| obs.feed_id == target.feed_id)
+                .ok_or_else(|| error!(OracleError::InvalidBatch))?;
+
+            let timestamp_ns = obs
+                .timestamp_us
+                .checked_mul(1_000)
+                .ok_or_else(|| error!(OracleError::InvalidPayload))?;
+            apply_verified_update(account, &clock, timestamp_ns, obs.price)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_stork_feeds<'info>(
+        ctx: Context<'info, UpdateStorkFeeds<'info>>,
+        updates: Vec<StorkFeedUpdate>,
+    ) -> Result<()> {
+        ensure_oracle(&ctx.accounts.payer)?;
+        let accounts = ctx.remaining_accounts;
+        require!(
+            !updates.is_empty() && updates.len() == accounts.len(),
+            OracleError::InvalidBatch
+        );
+
+        let stork_evm_pubkey = read_stork_evm_pubkey(&ctx.accounts.stork_config.to_account_info())?;
+        let clock = Clock::get()?;
+        let mut previous = None;
+        for (update, account) in updates.iter().zip(accounts) {
+            require!(previous < Some(account.key), OracleError::InvalidBatch);
+            previous = Some(account.key);
+
+            verify_feed_pda(
+                account,
+                STORK_PROVIDER_SEED,
+                update.symbol.as_bytes(),
+                update.bump,
+            )?;
+            verify_stork_evm_signature(&stork_evm_pubkey, update)?;
+
+            let price = i64::try_from(update.quantized_value / STORK_QUANTIZATION_DIVISOR)
+                .map_err(|_| error!(OracleError::PriceOutOfRange))?;
+            apply_verified_update(account, &clock, update.timestamp_ns, price)?;
+        }
         Ok(())
     }
 
@@ -84,113 +144,7 @@ pub mod ephemeral_oracle {
         provider: String,
         symbol: String,
     ) -> Result<()> {
-        ensure_oracle(&ctx.accounts.payer)?;
-
-        let pda_seeds: &[&[u8]] = &[SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()];
-        let price_feed_key = ctx.accounts.price_feed.key();
-        let buffer_seeds: &[&[u8]] = &[b"buffer", price_feed_key.as_ref()];
-
-        let (_, delegate_account_bump) =
-            Pubkey::find_program_address(pda_seeds, ctx.accounts.owner_program.key);
-        let (_, buffer_pda_bump) =
-            Pubkey::find_program_address(buffer_seeds, ctx.accounts.owner_program.key);
-
-        let delegate_account_bump_slice: [u8; 1] = [delegate_account_bump];
-        let pda_signer_seed_vec = seeds_with_bump(pda_seeds, &delegate_account_bump_slice);
-        let pda_signer_seeds: &[&[&[u8]]] = &[&pda_signer_seed_vec];
-
-        let buffer_bump_slice: [u8; 1] = [buffer_pda_bump];
-        let buffer_signer_seed_vec = seeds_with_bump(buffer_seeds, &buffer_bump_slice);
-        let buffer_signer_seeds: &[&[&[u8]]] = &[&buffer_signer_seed_vec];
-
-        let payer_info = ctx.accounts.payer.to_account_info();
-        let system_program_info = ctx.accounts.system_program.to_account_info();
-        let data_len = ctx.accounts.price_feed.data_len();
-
-        create_pda(
-            &ctx.accounts.buffer_price_feed,
-            ctx.accounts.owner_program.key,
-            data_len,
-            buffer_signer_seeds,
-            &system_program_info,
-            &payer_info,
-        )?;
-
-        {
-            let pda_ro = ctx.accounts.price_feed.try_borrow_data()?;
-            let mut buf = ctx.accounts.buffer_price_feed.try_borrow_mut_data()?;
-            buf.copy_from_slice(&pda_ro);
-        }
-
-        {
-            let mut pda_mut = ctx.accounts.price_feed.try_borrow_mut_data()?;
-            pda_mut.fill(0);
-        }
-
-        if ctx.accounts.price_feed.owner != system_program_info.key {
-            ctx.accounts.price_feed.assign(system_program_info.key);
-        }
-
-        if ctx.accounts.price_feed.owner != ctx.accounts.delegation_program.key {
-            invoke_signed(
-                &system_instruction::assign(
-                    ctx.accounts.price_feed.key,
-                    ctx.accounts.delegation_program.key,
-                ),
-                &[ctx.accounts.price_feed.clone(), system_program_info.clone()],
-                pda_signer_seeds,
-            )?;
-        }
-
-        let delegate_args = DelegateAccountArgs {
-            commit_frequency_ms: u32::MAX,
-            seeds: pda_seeds.iter().map(|seed| seed.to_vec()).collect(),
-            validator: Some(system_program::id()),
-        };
-
-        let mut data = (DELEGATE_WITH_ANY_VALIDATOR_DISCRIMINATOR as u64)
-            .to_le_bytes()
-            .to_vec();
-        delegate_args
-            .serialize(&mut data)
-            .map_err(|_| ProgramError::InvalidInstructionData)?;
-
-        let delegation_instruction = Instruction {
-            program_id: ctx.accounts.delegation_program.key(),
-            accounts: vec![
-                AccountMeta::new(ctx.accounts.payer.key(), true),
-                AccountMeta::new(price_feed_key, true),
-                AccountMeta::new_readonly(ctx.accounts.owner_program.key(), false),
-                AccountMeta::new(ctx.accounts.buffer_price_feed.key(), false),
-                AccountMeta::new(ctx.accounts.delegation_record_price_feed.key(), false),
-                AccountMeta::new(ctx.accounts.delegation_metadata_price_feed.key(), false),
-                AccountMeta::new_readonly(system_program::id(), false),
-            ],
-            data,
-        };
-
-        invoke_signed(
-            &delegation_instruction,
-            &[
-                payer_info.clone(),
-                ctx.accounts.price_feed.clone(),
-                ctx.accounts.owner_program.clone(),
-                ctx.accounts.buffer_price_feed.clone(),
-                ctx.accounts.delegation_record_price_feed.clone(),
-                ctx.accounts.delegation_metadata_price_feed.clone(),
-                system_program_info.clone(),
-            ],
-            pda_signer_seeds,
-        )?;
-
-        close_pda_with_system_transfer(
-            &ctx.accounts.buffer_price_feed,
-            buffer_signer_seeds,
-            &payer_info,
-            &system_program_info,
-        )?;
-
-        Ok(())
+        ctx.accounts.delegate(&provider, &symbol)
     }
 
     pub fn undelegate_price_feed(
@@ -198,15 +152,7 @@ pub mod ephemeral_oracle {
         _provider: String,
         _symbol: String,
     ) -> Result<()> {
-        ensure_oracle(&ctx.accounts.payer)?;
-
-        commit_and_undelegate_accounts(
-            &ctx.accounts.payer,
-            vec![&ctx.accounts.price_feed.to_account_info()],
-            &ctx.accounts.magic_context,
-            &ctx.accounts.magic_program,
-        )?;
-        Ok(())
+        ctx.accounts.undelegate()
     }
 
     pub fn close_price_feed(
@@ -223,48 +169,43 @@ pub mod ephemeral_oracle {
     }
 
     pub fn sample(ctx: Context<Sample>) -> Result<()> {
-        // Deserialize the price feed
-        let data_ref = ctx.accounts.price_update.data.borrow();
-        let price_update = PriceUpdateV2::try_deserialize_unchecked(&mut data_ref.as_ref())
-            .map_err(Into::<Error>::into)?;
-
-        // Reject if the update is older than 60 seconds
-        let maximum_age: u64 = 60;
-
-        // Feed id is the price_update account address
-        let feed_id: [u8; 32] = ctx.accounts.price_update.key().to_bytes();
-
-        let price = price_update.get_price_no_older_than(&Clock::get()?, maximum_age, &feed_id)?;
+        let feed = &ctx.accounts.price_update;
+        let feed_info = feed.to_account_info();
+        let publish_time_ms = {
+            let data = feed_info.try_borrow_data()?;
+            PriceUpdateV3::read_publish_time_ms(&data)
+        };
+        let feed_id = feed.key().to_bytes();
+        let price_update = feed.receiver_update();
+        let price = price_update.get_price_no_older_than(&Clock::get()?, 60, &feed_id)?;
 
         msg!(
-            "The price is ({} ± {}) * 10^-{}",
+            "The price is ({} ± {}) * 10^(-{})",
             price.price,
             price.conf,
             price.exponent
         );
         msg!(
             "The price is: {}",
-            price.price as f64 * 10_f64.powi(-price.exponent)
+            price.price as f64 * 10_f64.powf(-f64::from(price.exponent))
         );
         msg!("Slot: {}", price_update.posted_slot);
+        msg!("Publish time ms: {:?}", publish_time_ms);
         msg!("Message: {:?}", price_update.price_message);
 
         Ok(())
     }
 }
 
-/* -------------------- Accounts -------------------- */
-
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String, feed_id: [u8; 32], exponent: i32)]
 pub struct InitializePriceFeed<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    // Allocate for the actual V3 struct, not V2
     #[account(
         init,
         payer = payer,
-        space = 8 + size_of::<PriceUpdateV3>(),
+        space = PriceUpdateV3::SPACE,
         seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
         bump
     )]
@@ -273,111 +214,63 @@ pub struct InitializePriceFeed<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(provider: String, update_data: UpdateData)]
-pub struct UpdatePriceFeed<'info> {
+#[instruction(provider: String, symbol: String)]
+pub struct ResizePriceFeed<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
     #[account(
         mut,
-        seeds = [SEED_PREFIX, provider.as_bytes(), update_data.symbol.as_bytes()],
+        realloc = PriceUpdateV3::SPACE,
+        realloc::payer = payer,
+        realloc::zero = true,
+        seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
         bump
     )]
     pub price_feed: Account<'info, PriceUpdateV3>,
-}
-
-#[derive(Accounts)]
-#[instruction(provider: String, symbol: String)]
-pub struct DelegatePriceFeed<'info> {
-    pub payer: Signer<'info>,
-    /// CHECK: delegated PDA
-    #[account(
-        mut,
-        seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
-        bump
-    )]
-    pub price_feed: AccountInfo<'info>,
-    /// CHECK: The buffer account
-    #[account(
-        mut,
-        seeds = [b"buffer", price_feed.key().as_ref()],
-        bump,
-        seeds::program = crate::id()
-    )]
-    pub buffer_price_feed: AccountInfo<'info>,
-    /// CHECK: The delegation record account
-    #[account(
-        mut,
-        seeds = [b"delegation", price_feed.key().as_ref()],
-        bump,
-        seeds::program = delegation_program.key()
-    )]
-    pub delegation_record_price_feed: AccountInfo<'info>,
-    /// CHECK: The delegation metadata account
-    #[account(
-        mut,
-        seeds = [b"delegation-metadata", price_feed.key().as_ref()],
-        bump,
-        seeds::program = delegation_program.key()
-    )]
-    pub delegation_metadata_price_feed: AccountInfo<'info>,
-    /// CHECK: The owner program of the delegated account PDA.
-    #[account(address = crate::id())]
-    pub owner_program: AccountInfo<'info>,
-    /// CHECK: The delegation program.
-    #[account(address = ephemeral_rollups_sdk::id())]
-    pub delegation_program: AccountInfo<'info>,
     pub system_program: Program<'info, System>,
 }
 
-#[commit]
 #[derive(Accounts)]
-#[instruction(provider: String, symbol: String)]
-pub struct UndelegatePriceFeed<'info> {
+pub struct UpdatePythFeeds<'info> {
     pub payer: Signer<'info>,
-    /// CHECK: undelegated PDA
-    #[account(
-        mut,
-        seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
-        bump
-    )]
-    pub price_feed: AccountInfo<'info>,
+    /// CHECK: Verified against PYTH_STORAGE_ID, PYTH_LAZER_PROGRAM_ID, and discriminator.
+    pub pyth_storage: UncheckedAccount<'info>,
+    /// CHECK: Solana instructions sysvar.
+    #[account(address = instructions::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct UpdateStorkFeeds<'info> {
+    pub payer: Signer<'info>,
+    /// CHECK: Verified against STORK_CONFIG_ID, STORK_PROGRAM_ID, and discriminator.
+    pub stork_config: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
 #[instruction(provider: String, symbol: String)]
 pub struct ClosePriceFeed<'info> {
+    #[account(mut)]
     pub payer: Signer<'info>,
-    /// CHECK: PDA to close
+    /// CHECK: PDA to close.
     #[account(
         mut,
         seeds = [SEED_PREFIX, provider.as_bytes(), symbol.as_bytes()],
         bump
     )]
-    pub price_feed: AccountInfo<'info>,
+    pub price_feed: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
 pub struct Sample<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    /// CHECK: external price update account
-    pub price_update: AccountInfo<'info>,
+    pub price_update: Account<'info, PriceUpdateV3>,
 }
 
-/* -------------------- State -------------------- */
-
-#[account]
-#[derive(BorshSchema)]
-pub struct PriceUpdateV3 {
-    pub write_authority: Pubkey,
-    pub verification_level: VerificationLevel,
-    pub price_message: PriceFeedMessage,
-    pub posted_slot: u64,
-}
-
-/* -------------------- Helpers & Errors -------------------- */
-
-fn ensure_oracle(payer: &Signer) -> Result<()> {
+fn ensure_oracle(
+    #[cfg_attr(feature = "test-mode", allow(unused_variables))] payer: &Signer,
+) -> Result<()> {
     #[cfg(not(feature = "test-mode"))]
     require_keys_eq!(payer.key(), ORACLE_IDENTITY, OracleError::Unauthorized);
     Ok(())
@@ -387,4 +280,18 @@ fn ensure_oracle(payer: &Signer) -> Result<()> {
 pub enum OracleError {
     #[msg("Unauthorized")]
     Unauthorized,
+    #[msg("Price is outside the account's i64 range")]
+    PriceOutOfRange,
+    #[msg("Invalid price feed batch")]
+    InvalidBatch,
+    #[msg("Invalid oracle signature")]
+    InvalidSignature,
+    #[msg("Untrusted or expired oracle signer")]
+    UntrustedSigner,
+    #[msg("Invalid oracle payload")]
+    InvalidPayload,
+    #[msg("Invalid upstream oracle config account")]
+    InvalidOracleConfig,
+    #[msg("Source timestamp is too far in the future")]
+    TimestampInFuture,
 }
