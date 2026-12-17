@@ -115,6 +115,13 @@ Use the configured feed ID if it differs. Existing feeds store decimal places
 as a positive exponent (for example, `8`), so divide the integer price by
 `10^exponent`.
 
+The dependency-free [`ephemeral-oracle-client`](client) crate checks the owner
+and the layout, and returns the price with its millisecond publish time:
+
+```rust
+let price = Price::from_account(&feed.owner.to_bytes(), &feed.try_borrow_data()?);
+```
+
 ## Example Price Feeds
 
 | Asset Pair | Feed Provider | Address                                          |

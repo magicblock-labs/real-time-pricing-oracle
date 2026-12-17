@@ -1,2 +1,4 @@
 /target
+/client/target
+/client/Cargo.lock
 .idea
