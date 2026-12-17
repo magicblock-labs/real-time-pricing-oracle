@@ -122,6 +122,10 @@ and the layout, and returns the price with its millisecond publish time:
 let price = Price::from_account(&feed.owner.to_bytes(), &feed.try_borrow_data()?);
 ```
 
+Programs that keep reading `PriceUpdateV2` can call
+`ephemeral_oracle_client::publish_time_ms(&data)` instead of reading the offset
+by hand.
+
 ## Example Price Feeds
 
 | Asset Pair | Feed Provider | Address                                          |

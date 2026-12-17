@@ -50,3 +50,17 @@ program owns it:
 ```rust,ignore
 let price = Price::from_account(&feed.owner.to_bytes(), &feed.try_borrow_data()?);
 ```
+
+## Existing integrations
+
+Programs that read a feed as a Pyth `PriceUpdateV2` keep working unchanged. To
+also get the millisecond publish time, add one call on the same account data:
+
+```rust,ignore
+let update = PriceUpdateV2::try_deserialize_unchecked(&mut data.as_ref())?;
+let price = update.get_price_no_older_than(&Clock::get()?, 60, &feed_id)?;
+
+// `None` on feeds created before millisecond timestamps.
+let publish_time_ms = ephemeral_oracle_client::publish_time_ms(&data)
+    .unwrap_or(price.publish_time * 1_000);
+```

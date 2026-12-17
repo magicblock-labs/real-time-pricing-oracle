@@ -44,10 +44,7 @@ impl Price {
     /// Returns `None` unless the oracle program owns the account, the data is
     /// a price feed, and a price has been published to it.
     pub fn from_account(owner: &[u8; 32], data: &[u8]) -> Option<Self> {
-        if owner != &PROGRAM_ID
-            || !data.starts_with(&DISCRIMINATOR)
-            || *data.get(VERIFICATION_LEVEL)? != FULL
-        {
+        if owner != &PROGRAM_ID || !is_feed(data) {
             return None;
         }
         let posted_slot = u64::from_le_bytes(field(data, POSTED_SLOT)?);
@@ -56,17 +53,32 @@ impl Price {
             return None;
         }
         let publish_time = i64::from_le_bytes(field(data, PUBLISH_TIME)?);
-        let publish_time_ms = field(data, PUBLISH_TIME_MS)
-            .map(i64::from_le_bytes)
-            .filter(|&ms| ms > 0)
-            .unwrap_or_else(|| publish_time.saturating_mul(1000));
         Some(Self {
             price: i64::from_le_bytes(field(data, PRICE)?),
             decimals: i32::from_le_bytes(field(data, DECIMALS)?),
-            publish_time_ms,
+            publish_time_ms: publish_time_ms(data)
+                .unwrap_or_else(|| publish_time.saturating_mul(1000)),
             posted_slot,
         })
     }
+}
+
+/// Reads the millisecond publish time from a feed account's data, for code
+/// that already reads the rest of the feed as a Pyth `PriceUpdateV2`.
+///
+/// Returns `None` if the data is not a price feed or the feed has no
+/// millisecond timestamp, as on feeds created before they existed.
+pub fn publish_time_ms(data: &[u8]) -> Option<i64> {
+    if !is_feed(data) {
+        return None;
+    }
+    field(data, PUBLISH_TIME_MS)
+        .map(i64::from_le_bytes)
+        .filter(|&ms| ms > 0)
+}
+
+fn is_feed(data: &[u8]) -> bool {
+    data.starts_with(&DISCRIMINATOR) && data.get(VERIFICATION_LEVEL) == Some(&FULL)
 }
 
 fn field<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
@@ -115,6 +127,7 @@ mod tests {
             ..PRICE_AT_SECONDS
         };
         assert_eq!(Price::from_account(&PROGRAM_ID, &feed()), Some(price));
+        assert_eq!(publish_time_ms(&feed()), Some(1_700_000_000_123));
     }
 
     #[test]
@@ -126,6 +139,7 @@ mod tests {
             Price::from_account(&PROGRAM_ID, &legacy[..134]),
             Some(PRICE_AT_SECONDS)
         );
+        assert_eq!(publish_time_ms(&legacy[..134]), None);
 
         // A resized feed has an empty trailer until its next update.
         let mut resized = feed();
@@ -134,6 +148,7 @@ mod tests {
             Price::from_account(&PROGRAM_ID, &resized),
             Some(PRICE_AT_SECONDS)
         );
+        assert_eq!(publish_time_ms(&resized), None);
     }
 
     #[test]
@@ -146,10 +161,12 @@ mod tests {
         let mut other_account = feed();
         other_account[0] ^= 1;
         assert_eq!(Price::from_account(&PROGRAM_ID, &other_account), None);
+        assert_eq!(publish_time_ms(&other_account), None);
 
         let mut partially_verified = feed();
         partially_verified[VERIFICATION_LEVEL] = 0;
         assert_eq!(Price::from_account(&PROGRAM_ID, &partially_verified), None);
+        assert_eq!(publish_time_ms(&partially_verified), None);
 
         for len in [0, DISCRIMINATOR.len(), PUBLISH_TIME_MS - 1] {
             assert_eq!(Price::from_account(&PROGRAM_ID, &feed()[..len]), None);
