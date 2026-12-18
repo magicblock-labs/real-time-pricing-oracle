@@ -9,7 +9,7 @@ crate-type = ["cdylib", "lib"]
 name = "ephemeral_oracle"
 
 [features]
-default = []
+default = ["solana-security-txt"]
 test-mode = []
 cpi = ["no-entrypoint"]
 no-entrypoint = []
@@ -27,3 +27,4 @@ solana-instructions-sysvar = "3.0.1"
 solana-keccak-hasher = "3.1.0"
 solana-sdk-ids = "3.1.0"
 solana-secp256k1-recover = "3.3.1"
+solana-security-txt = { version = "1.1.2", optional = true }

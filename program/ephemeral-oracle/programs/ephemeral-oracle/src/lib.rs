@@ -22,6 +22,16 @@ use wire::{SEED_PREFIX, UPDATE_PYTH_FEEDS, UPDATE_STORK_FEEDS};
 
 declare_id!(wire::ORACLE_ID);
 
+#[cfg(all(feature = "solana-security-txt", not(feature = "no-entrypoint")))]
+solana_security_txt::security_txt! {
+    name: "MagicBlock Ephemeral Oracle",
+    project_url: "https://magicblock.xyz",
+    contacts: "email:dev@magicblock.gg,twitter:@magicblock",
+    policy: "https://github.com/magicblock-labs/real-time-pricing-oracle/security",
+    preferred_languages: "en",
+    source_code: "https://github.com/magicblock-labs/real-time-pricing-oracle"
+}
+
 #[cfg(not(feature = "test-mode"))]
 const ORACLE_IDENTITY: Pubkey = pubkey!("MPUxHCpNUy3K1CSVhebAmTbcTCKVxfk9YMDcUP2ZnEA");
 
